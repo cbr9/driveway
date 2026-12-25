@@ -454,6 +454,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "drivevfs-cli"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "clap",
+ "drivevfs-core",
+ "drivevfs-daemon",
+ "drivevfs-ipc",
+ "drivevfs-mock-gdrive",
+ "drivevfs-provider-gdrive",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "drivevfs-core"
 version = "0.1.0"
 dependencies = [

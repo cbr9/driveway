@@ -1,0 +1,140 @@
+use std::sync::Arc;
+
+use chrono::Utc;
+use clap::Parser;
+use drivevfs_cli::{run_cli, Cli};
+use drivevfs_core::config::{AccountConfig, Config};
+use drivevfs_core::credentials::{CredentialStore, MemoryCredentialStore};
+use drivevfs_core::model::OAuthTokens;
+use drivevfs_daemon::DaemonController;
+use drivevfs_ipc::IpcServer;
+use drivevfs_mock_gdrive::MockGDriveServer;
+use drivevfs_provider_gdrive::RetryPolicy;
+use tokio_util::sync::CancellationToken;
+
+#[test]
+fn parses_cli_subcommands() {
+    let cli = Cli::try_parse_from(["drivevfs", "--json", "pin", "/Docs", "-r"]).unwrap();
+    assert!(cli.json);
+    let cli2 = Cli::try_parse_from([
+        "drivevfs",
+        "resolve",
+        "7",
+        "--strategy",
+        "keep-both",
+    ])
+    .unwrap();
+    assert!(format!("{:?}", cli2.command).contains("KeepBoth"));
+}
+
+#[tokio::test]
+async fn cli_commands_drive_live_daemon() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = MockGDriveServer::start().await;
+    srv.seed_file("f1", &srv.root_id(), "hello.txt", vec![7u8; 1024], true);
+
+    let creds = Arc::new(MemoryCredentialStore::new());
+    creds
+        .save_tokens(
+            "acc1",
+            &OAuthTokens {
+                access_token: "tok".into(),
+                refresh_token: "ref".into(),
+                expires_at: Utc::now().timestamp() + 3600,
+            },
+        )
+        .await
+        .unwrap();
+
+    let sock = dir.path().join("d.sock");
+    let cfg_path = dir.path().join("config.toml");
+    let cfg = Config {
+        cache_dir: dir.path().join("cache"),
+        data_dir: dir.path().join("data"),
+        ipc_socket_path: sock.clone(),
+        chunk_size_bytes: 512,
+        upload_chunk_bytes: 512,
+        poll_interval_secs: 60,
+        cache_high_watermark_bytes: 1024 * 1024,
+        cache_low_watermark_bytes: 512 * 1024,
+        accounts: vec![AccountConfig {
+            id: "acc1".into(),
+            email: "u@example.com".into(),
+            provider: "gdrive".into(),
+            mount_point: dir.path().join("mnt"),
+            oauth_client_id: "cid".into(),
+            oauth_client_secret: None,
+            api_base_url: srv.base_url(),
+            oauth_base_url: srv.base_url(),
+            include_shared_drives: true,
+            include_shared_with_me: true,
+            read_only: false,
+            use_file_keyring: false,
+        }],
+    };
+    cfg.save(&cfg_path).unwrap();
+
+    let controller = Arc::new(
+        DaemonController::from_config(&cfg, RetryPolicy::fast_for_tests(), Some(creds)).unwrap(),
+    );
+    controller.initial_sync_all().await;
+
+    let server = IpcServer::new(sock.clone(), controller);
+    let listener = server.bind().unwrap();
+    let cancel = CancellationToken::new();
+    let c2 = cancel.clone();
+    let task = tokio::spawn(async move { server.serve_listener(listener, c2).await.unwrap() });
+
+    let cfg_s = cfg_path.to_str().unwrap();
+    let sock_s = sock.to_str().unwrap();
+
+    let status_out = run_cli(
+        Cli::try_parse_from(["drivevfs", "--config", cfg_s, "--socket", sock_s, "status"]).unwrap(),
+    )
+    .await
+    .unwrap();
+    assert!(status_out.contains("acc1"));
+
+    let ls_out = run_cli(
+        Cli::try_parse_from(["drivevfs", "--config", cfg_s, "--socket", sock_s, "ls", "/"])
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert!(ls_out.contains("hello.txt"));
+
+    let pin_out = run_cli(
+        Cli::try_parse_from([
+            "drivevfs", "--config", cfg_s, "--socket", sock_s, "pin", "/hello.txt",
+        ])
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert!(pin_out.contains("Pinned 1"));
+
+    let stats_json = run_cli(
+        Cli::try_parse_from([
+            "drivevfs", "--config", cfg_s, "--socket", sock_s, "--json", "cache", "stats",
+        ])
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert!(stats_json.contains("\"pinned_bytes\": 1024"));
+
+    run_cli(
+        Cli::try_parse_from(["drivevfs", "--config", cfg_s, "--socket", sock_s, "pause"]).unwrap(),
+    )
+    .await
+    .unwrap();
+    let paused_status = run_cli(
+        Cli::try_parse_from(["drivevfs", "--config", cfg_s, "--socket", sock_s, "status"]).unwrap(),
+    )
+    .await
+    .unwrap();
+    assert!(paused_status.contains("state=paused"));
+
+    cancel.cancel();
+    task.await.unwrap();
+}
