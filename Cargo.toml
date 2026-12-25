@@ -7,6 +7,7 @@ members = [
     "crates/mock-gdrive",
     "crates/provider-gdrive",
     "crates/vfs",
+    "crates/sync",
 ]
 
 [workspace.package]
@@ -37,6 +38,7 @@ sha2 = "0.10"
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["rt"] }
 toml = "0.8"
 tracing = "0.1"
 url = "2"
@@ -48,3 +50,4 @@ drivevfs-cache = { path = "crates/cache" }
 drivevfs-mock-gdrive = { path = "crates/mock-gdrive" }
 drivevfs-provider-gdrive = { path = "crates/provider-gdrive" }
 drivevfs-vfs = { path = "crates/vfs" }
+drivevfs-sync = { path = "crates/sync" }

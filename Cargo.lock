@@ -416,6 +416,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "drivevfs-sync"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "chrono",
+ "drivevfs-cache",
+ "drivevfs-core",
+ "drivevfs-mock-gdrive",
+ "drivevfs-provider-gdrive",
+ "drivevfs-store",
+ "drivevfs-vfs",
+ "fuse3",
+ "libc",
+ "md5",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "drivevfs-vfs"
 version = "0.1.0"
 dependencies = [
@@ -2039,6 +2062,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
+ "futures-util",
  "libc",
  "pin-project-lite",
  "tokio",
