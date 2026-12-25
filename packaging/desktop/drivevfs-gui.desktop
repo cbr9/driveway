@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=drivevfs
+GenericName=Google Drive Client
+Comment=Manage on-demand Google Drive mounts, offline pins, cache, and conflicts
+Exec=/usr/bin/drivevfs-gui
+Icon=folder-cloud
+Terminal=false
+Categories=Network;FileTransfer;Utility;
+StartupNotify=true

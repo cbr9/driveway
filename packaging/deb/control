@@ -1,0 +1,11 @@
+Package: drivevfs
+Version: 0.1.0
+Section: net
+Priority: optional
+Architecture: amd64
+Depends: fuse3, libc6
+Maintainer: drivevfs contributors <dev@drivevfs.local>
+Description: On-demand Google Drive FUSE client for Linux written in Rust
+ drivevfs mounts Google Drive as a virtual filesystem using fuse3 with
+ HTTP Range chunk caching, offline pinning, writeback resumable uploads,
+ conflict resolution, a headless daemon, a CLI, and an iced + tray GUI.
