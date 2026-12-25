@@ -69,6 +69,7 @@ struct TokenEndpointResponse {
     expires_in: i64,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run_pkce_loopback_login(
     http: &reqwest::Client,
     oauth_base_url: &str,

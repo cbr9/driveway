@@ -238,10 +238,7 @@ fn relative_path(from_dir: &str, to_path: &str) -> String {
     {
         common += 1;
     }
-    let mut out = Vec::new();
-    for _ in common..from_parts.len() {
-        out.push("..");
-    }
+    let mut out = vec![".."; from_parts.len() - common];
     for part in &to_parts[common..] {
         out.push(part);
     }

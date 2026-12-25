@@ -724,7 +724,9 @@ mod tests {
         store.get_node_by_remote_id(id).unwrap().unwrap().inode
     }
 
-    fn setup(chunk_size: u64, delay_ms: u64) -> (tempfile::TempDir, Store, Arc<BlockCache>, Arc<Mutex<Vec<(String, u64, u64)>>>) {
+    type RangeLog = Arc<Mutex<Vec<(String, u64, u64)>>>;
+
+    fn setup(chunk_size: u64, delay_ms: u64) -> (tempfile::TempDir, Store, Arc<BlockCache>, RangeLog) {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open_in_memory().unwrap();
         store.init_roots("acc", "a@b.c", "root", false, false).unwrap();

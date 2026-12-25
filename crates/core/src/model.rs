@@ -123,6 +123,7 @@ pub struct FileListPage {
     pub next_page_token: Option<String>,
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ChangeEvent {
@@ -151,6 +152,7 @@ pub struct UploadSession {
     pub upload_uri: String,
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UploadChunkResult {
     InProgress { next_offset: u64 },

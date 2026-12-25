@@ -192,9 +192,7 @@ impl MockInner {
     }
 
     fn check_auth(&self, headers: &HeaderMap) -> Option<Response> {
-        let Some(ref expected) = self.required_bearer else {
-            return None;
-        };
+        let expected = self.required_bearer.as_ref()?;
         let auth = headers
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok());

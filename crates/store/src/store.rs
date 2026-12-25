@@ -560,7 +560,8 @@ impl Store {
         let mut conn = self.lock();
         let tx = conn.transaction().map_err(db_err)?;
 
-        let orphans: Vec<(u64, Option<String>, Option<String>, bool, String)> = {
+        type OrphanRow = (u64, Option<String>, Option<String>, bool, String);
+        let orphans: Vec<OrphanRow> = {
             let mut stmt = tx
                 .prepare(
                     "SELECT inode, parent_remote_id, drive_id, shared_with_me, remote_id

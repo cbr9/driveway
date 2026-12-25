@@ -25,5 +25,5 @@ pub async fn mount_unprivileged(
     Session::new(opts)
         .mount_with_unprivileged(fs, mount_point)
         .await
-        .map_err(|e| CoreError::Io(e))
+        .map_err(CoreError::Io)
 }

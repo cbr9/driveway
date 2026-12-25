@@ -747,7 +747,7 @@ impl SyncEngine {
             }));
         }
         for h in handles {
-            let _ = h.await.map_err(|e| CoreError::Other(e.to_string()))??;
+            h.await.map_err(|e| CoreError::Other(e.to_string()))??;
         }
         Ok(())
     }
