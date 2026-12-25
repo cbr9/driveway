@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/core",
     "crates/store",
+    "crates/cache",
 ]
 
 [workspace.package]
@@ -16,14 +17,17 @@ async-trait = "0.1"
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
 dirs = "5"
+md5 = "0.7"
 rusqlite = { version = "0.34", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
 thiserror = "2"
-tokio = { version = "1", features = ["fs", "io-util", "macros", "rt-multi-thread", "sync"] }
+tokio = { version = "1", features = ["fs", "io-util", "macros", "rt-multi-thread", "sync", "time"] }
 toml = "0.8"
+tracing = "0.1"
 uuid = { version = "1", features = ["v4"] }
 
 drivevfs-core = { path = "crates/core" }
 drivevfs-store = { path = "crates/store" }
+drivevfs-cache = { path = "crates/cache" }
