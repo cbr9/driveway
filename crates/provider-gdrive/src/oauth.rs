@@ -92,7 +92,7 @@ pub async fn run_pkce_loopback_login(
 
     eprintln!("Open this URL to authorize drivevfs:\n\n  {auth_url}\n");
     if open_browser {
-        let _ = std::process::Command::new("xdg-open").arg(&auth_url).spawn();
+        let _ = drivevfs_core::platform::open_with_system(&auth_url);
     }
 
     let (mut stream, _) = listener.accept().await?;
