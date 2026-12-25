@@ -9,6 +9,7 @@ name = "drivevfs-gui"
 path = "src/main.rs"
 
 [dependencies]
+chrono.workspace = true
 clap.workspace = true
 drivevfs-core.workspace = true
 drivevfs-ipc.workspace = true

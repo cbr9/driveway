@@ -30,7 +30,7 @@ clap = { version = "4", features = ["derive"] }
 dirs = "5"
 fuse3 = { version = "0.10", features = ["tokio-runtime", "unprivileged"] }
 futures-util = "0.3"
-iced = { version = "0.13", default-features = false, features = ["tiny-skia", "tokio", "fira-sans", "auto-detect-theme"] }
+iced = { version = "0.13", default-features = false, features = ["tiny-skia", "tokio", "fira-sans", "auto-detect-theme", "svg"] }
 ksni = "0.3"
 libc = "0.2"
 md5 = "0.7"
