@@ -1,0 +1,31 @@
+[package]
+name = "drivevfs-daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "drivevfsd"
+path = "src/main.rs"
+
+[dependencies]
+async-trait.workspace = true
+clap.workspace = true
+drivevfs-cache.workspace = true
+drivevfs-core.workspace = true
+drivevfs-ipc.workspace = true
+drivevfs-provider-gdrive.workspace = true
+drivevfs-store.workspace = true
+drivevfs-sync.workspace = true
+drivevfs-vfs.workspace = true
+fuse3.workspace = true
+libc.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+chrono.workspace = true
+drivevfs-mock-gdrive.workspace = true
+tempfile.workspace = true

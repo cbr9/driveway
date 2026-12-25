@@ -9,6 +9,7 @@ members = [
     "crates/vfs",
     "crates/sync",
     "crates/ipc",
+    "crates/daemon",
 ]
 
 [workspace.package]
@@ -23,6 +24,7 @@ axum = "0.8"
 base64 = "0.22"
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
 dirs = "5"
 fuse3 = { version = "0.10", features = ["tokio-runtime", "unprivileged"] }
 futures-util = "0.3"
@@ -42,6 +44,7 @@ tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi
 tokio-util = { version = "0.7", features = ["rt"] }
 toml = "0.8"
 tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"
 uuid = { version = "1", features = ["v4"] }
 
@@ -53,3 +56,4 @@ drivevfs-provider-gdrive = { path = "crates/provider-gdrive" }
 drivevfs-vfs = { path = "crates/vfs" }
 drivevfs-sync = { path = "crates/sync" }
 drivevfs-ipc = { path = "crates/ipc" }
+drivevfs-daemon = { path = "crates/daemon" }
