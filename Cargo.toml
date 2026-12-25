@@ -5,6 +5,7 @@ members = [
     "crates/store",
     "crates/cache",
     "crates/mock-gdrive",
+    "crates/provider-gdrive",
 ]
 
 [workspace.package]
@@ -16,21 +17,29 @@ authors = ["drivevfs contributors"]
 [workspace.dependencies]
 async-trait = "0.1"
 axum = "0.8"
+base64 = "0.22"
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
 dirs = "5"
 md5 = "0.7"
+oo7 = { version = "0.5", default-features = false, features = ["tokio", "native_crypto"] }
+rand = "0.9"
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "stream", "query", "form", "http2"] }
 rusqlite = { version = "0.34", features = ["bundled"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 toml = "0.8"
 tracing = "0.1"
+url = "2"
 uuid = { version = "1", features = ["v4"] }
 
 drivevfs-core = { path = "crates/core" }
 drivevfs-store = { path = "crates/store" }
 drivevfs-cache = { path = "crates/cache" }
 drivevfs-mock-gdrive = { path = "crates/mock-gdrive" }
+drivevfs-provider-gdrive = { path = "crates/provider-gdrive" }
