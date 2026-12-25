@@ -6,6 +6,7 @@ members = [
     "crates/cache",
     "crates/mock-gdrive",
     "crates/provider-gdrive",
+    "crates/vfs",
 ]
 
 [workspace.package]
@@ -21,6 +22,9 @@ base64 = "0.22"
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
 dirs = "5"
+fuse3 = { version = "0.10", features = ["tokio-runtime", "unprivileged"] }
+futures-util = "0.3"
+libc = "0.2"
 md5 = "0.7"
 oo7 = { version = "0.5", default-features = false, features = ["tokio", "native_crypto"] }
 rand = "0.9"
@@ -43,3 +47,4 @@ drivevfs-store = { path = "crates/store" }
 drivevfs-cache = { path = "crates/cache" }
 drivevfs-mock-gdrive = { path = "crates/mock-gdrive" }
 drivevfs-provider-gdrive = { path = "crates/provider-gdrive" }
+drivevfs-vfs = { path = "crates/vfs" }

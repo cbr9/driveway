@@ -1,0 +1,910 @@
+use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
+use std::num::NonZeroU32;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+use bytes::Bytes;
+use chrono::Utc;
+use fuse3::raw::reply::{
+    DirectoryEntry, DirectoryEntryPlus, ReplyAttr, ReplyCreated, ReplyData, ReplyDirectory,
+    ReplyDirectoryPlus, ReplyEntry, ReplyInit, ReplyOpen, ReplyStatFs, ReplyWrite,
+};
+use fuse3::raw::{Filesystem, Request};
+use fuse3::{Errno, FileType, Inode, SetAttr};
+use futures_util::stream::{self, Stream};
+use serde_json::json;
+use tokio::sync::{Mutex, Notify};
+
+use drivevfs_cache::BlockCache;
+use drivevfs_core::error::CoreError;
+use drivevfs_core::gdoc::render_gdoc_desktop_stub;
+use drivevfs_core::model::{NodeKind, ROOT_INODE};
+use drivevfs_store::{NodeRow, Store, UploadOpKind};
+
+use crate::attr::{node_to_file_attr, node_to_fuse_file_type, DEFAULT_TTL};
+
+#[derive(Debug, Clone)]
+struct OpenHandle {
+    inode: u64,
+    generation: u64,
+    writable: bool,
+    dirty: bool,
+    base_revision_id: Option<String>,
+    base_md5: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct DriveFs {
+    store: Store,
+    cache: Arc<BlockCache>,
+    sync_notify: Arc<Notify>,
+    read_only: bool,
+    uid: u32,
+    gid: u32,
+    handles: Arc<Mutex<HashMap<u64, OpenHandle>>>,
+    next_fh: Arc<AtomicU64>,
+}
+
+impl DriveFs {
+    pub fn new(
+        store: Store,
+        cache: Arc<BlockCache>,
+        sync_notify: Arc<Notify>,
+        read_only: bool,
+        uid: u32,
+        gid: u32,
+    ) -> Self {
+        Self {
+            store,
+            cache,
+            sync_notify,
+            read_only,
+            uid,
+            gid,
+            handles: Arc::new(Mutex::new(HashMap::new())),
+            next_fh: Arc::new(AtomicU64::new(1)),
+        }
+    }
+
+    fn alloc_fh(&self) -> u64 {
+        self.next_fh.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn map_err(e: CoreError) -> Errno {
+        match e {
+            CoreError::NotFound(_) => Errno::from(libc::ENOENT),
+            CoreError::PermissionDenied(_) => Errno::from(libc::EACCES),
+            CoreError::Io(io) => {
+                if let Some(code) = io.raw_os_error() {
+                    Errno::from(code)
+                } else {
+                    Errno::from(libc::EIO)
+                }
+            }
+            _ => Errno::from(libc::EIO),
+        }
+    }
+
+    fn get_node_or_enoent(&self, inode: u64) -> fuse3::Result<NodeRow> {
+        self.store
+            .get_node(inode)
+            .map_err(Self::map_err)?
+            .ok_or_else(|| Errno::from(libc::ENOENT))
+    }
+
+    fn check_writable_node(&self, node: &NodeRow) -> fuse3::Result<()> {
+        if self.read_only {
+            return Err(Errno::from(libc::EROFS));
+        }
+        if node.read_only
+            || matches!(
+                node.kind,
+                NodeKind::VirtualFolder | NodeKind::GoogleDocStub | NodeKind::Shortcut
+            )
+        {
+            return Err(Errno::from(libc::EACCES));
+        }
+        Ok(())
+    }
+
+    async fn flush_handle_if_dirty(&self, fh: u64) -> fuse3::Result<()> {
+        let maybe_snapshot = {
+            let mut map = self.handles.lock().await;
+            let Some(h) = map.get_mut(&fh) else {
+                return Ok(());
+            };
+            if !h.dirty {
+                return Ok(());
+            }
+            h.dirty = false;
+            Some((h.inode, h.base_revision_id.clone(), h.base_md5.clone()))
+        };
+
+        let Some((inode, base_rev, base_md5)) = maybe_snapshot else {
+            return Ok(());
+        };
+        let node = self.get_node_or_enoent(inode)?;
+        let (size, md5_hex, staging_path) =
+            self.cache.finalize_dirty(inode).map_err(Self::map_err)?;
+        let now = Utc::now().timestamp();
+        self.store
+            .mark_dirty(inode, size, now, Some(&md5_hex))
+            .map_err(Self::map_err)?;
+        self.store
+            .cancel_content_uploads_for_inode(inode)
+            .map_err(Self::map_err)?;
+
+        let (op_kind, payload) = if node.is_local_only_id() {
+            (
+                UploadOpKind::CreateFile,
+                json!({
+                    "parent_inode": node.parent_inode.unwrap_or(ROOT_INODE),
+                    "name": node.name,
+                    "mime_type": node.mime_type,
+                    "total_size": size,
+                    "staging_path": staging_path.to_string_lossy(),
+                    "local_md5": md5_hex,
+                }),
+            )
+        } else {
+            (
+                UploadOpKind::UpdateContent,
+                json!({
+                    "remote_id": node.remote_id,
+                    "name": node.name,
+                    "mime_type": node.mime_type,
+                    "total_size": size,
+                    "staging_path": staging_path.to_string_lossy(),
+                    "local_md5": md5_hex,
+                    "base_revision_id": base_rev.or(node.revision_id),
+                    "base_md5": base_md5,
+                }),
+            )
+        };
+
+        self.store
+            .enqueue_upload(inode, op_kind, &payload.to_string())
+            .map_err(Self::map_err)?;
+        self.sync_notify.notify_one();
+        Ok(())
+    }
+
+    fn compute_shortcut_target(&self, node: &NodeRow) -> fuse3::Result<OsString> {
+        let target_remote = node
+            .target_remote_id
+            .as_deref()
+            .ok_or_else(|| Errno::from(libc::ENOENT))?;
+        let target_node = self
+            .store
+            .get_node_by_remote_id(target_remote)
+            .map_err(Self::map_err)?
+            .ok_or_else(|| Errno::from(libc::ENOENT))?;
+        let target_path = self
+            .store
+            .inode_to_path(target_node.inode)
+            .map_err(Self::map_err)?;
+        let parent_path = if let Some(pi) = node.parent_inode {
+            self.store.inode_to_path(pi).map_err(Self::map_err)?
+        } else {
+            "/".to_string()
+        };
+
+        let rel = relative_path(&parent_path, &target_path);
+        Ok(OsString::from(rel))
+    }
+
+    fn build_readdir_entries(&self, parent: Inode, offset: i64) -> fuse3::Result<Vec<DirectoryEntry>> {
+        let node = self.get_node_or_enoent(parent)?;
+        if !node.kind.is_dir() {
+            return Err(Errno::from(libc::ENOTDIR));
+        }
+        let parent_ino = node.parent_inode.unwrap_or(ROOT_INODE);
+        let children = self.store.list_children(parent).map_err(Self::map_err)?;
+
+        let mut all = Vec::with_capacity(children.len() + 2);
+        all.push(DirectoryEntry {
+            inode: parent,
+            kind: FileType::Directory,
+            name: OsString::from("."),
+            offset: 1,
+        });
+        all.push(DirectoryEntry {
+            inode: parent_ino,
+            kind: FileType::Directory,
+            name: OsString::from(".."),
+            offset: 2,
+        });
+        for (idx, child) in children.into_iter().enumerate() {
+            all.push(DirectoryEntry {
+                inode: child.inode,
+                kind: node_to_fuse_file_type(child.kind),
+                name: OsString::from(child.display_name),
+                offset: (idx + 3) as i64,
+            });
+        }
+        let skip = offset.max(0) as usize;
+        Ok(all.into_iter().skip(skip).collect())
+    }
+}
+
+fn relative_path(from_dir: &str, to_path: &str) -> String {
+    let from_parts: Vec<&str> = from_dir.split('/').filter(|s| !s.is_empty()).collect();
+    let to_parts: Vec<&str> = to_path.split('/').filter(|s| !s.is_empty()).collect();
+    let mut common = 0usize;
+    while common < from_parts.len()
+        && common < to_parts.len()
+        && from_parts[common] == to_parts[common]
+    {
+        common += 1;
+    }
+    let mut out = Vec::new();
+    for _ in common..from_parts.len() {
+        out.push("..");
+    }
+    for part in &to_parts[common..] {
+        out.push(part);
+    }
+    if out.is_empty() {
+        ".".to_string()
+    } else {
+        out.join("/")
+    }
+}
+
+fn is_write_flags(flags: u32) -> bool {
+    let f = flags as i32;
+    (f & libc::O_WRONLY) != 0 || (f & libc::O_RDWR) != 0 || (f & libc::O_TRUNC) != 0
+}
+
+impl Filesystem for DriveFs {
+    async fn init(&self, _req: Request) -> fuse3::Result<ReplyInit> {
+        let max_write = NonZeroU32::new(1024 * 1024).unwrap();
+        Ok(ReplyInit::new(max_write))
+    }
+
+    async fn destroy(&self, _req: Request) {}
+
+    async fn lookup(&self, _req: Request, parent: Inode, name: &OsStr) -> fuse3::Result<ReplyEntry> {
+        let name_str = name.to_str().ok_or_else(|| Errno::from(libc::ENOENT))?;
+        let child = self
+            .store
+            .lookup_child(parent, name_str)
+            .map_err(Self::map_err)?
+            .ok_or_else(|| Errno::from(libc::ENOENT))?;
+        let attr = node_to_file_attr(&child, self.uid, self.gid);
+        Ok(ReplyEntry {
+            ttl: DEFAULT_TTL,
+            attr,
+            generation: child.generation,
+        })
+    }
+
+    async fn getattr(
+        &self,
+        _req: Request,
+        inode: Inode,
+        _fh: Option<u64>,
+        _flags: u32,
+    ) -> fuse3::Result<ReplyAttr> {
+        let node = self.get_node_or_enoent(inode)?;
+        Ok(ReplyAttr {
+            ttl: DEFAULT_TTL,
+            attr: node_to_file_attr(&node, self.uid, self.gid),
+        })
+    }
+
+    async fn setattr(
+        &self,
+        _req: Request,
+        inode: Inode,
+        fh: Option<u64>,
+        set_attr: SetAttr,
+    ) -> fuse3::Result<ReplyAttr> {
+        let node = self.get_node_or_enoent(inode)?;
+        if let Some(new_size) = set_attr.size {
+            self.check_writable_node(&node)?;
+            let now = Utc::now().timestamp();
+            self.cache
+                .truncate(inode, new_size)
+                .await
+                .map_err(Self::map_err)?;
+            self.store
+                .update_node_size_mtime(inode, new_size, now)
+                .map_err(Self::map_err)?;
+            if let Some(fh_val) = fh {
+                let mut map = self.handles.lock().await;
+                if let Some(h) = map.get_mut(&fh_val) {
+                    h.dirty = true;
+                }
+            } else {
+                // Standalone truncate without open handle: finalize & enqueue immediately.
+                let (size, md5_hex, staging_path) =
+                    self.cache.finalize_dirty(inode).map_err(Self::map_err)?;
+                self.store
+                    .mark_dirty(inode, size, now, Some(&md5_hex))
+                    .map_err(Self::map_err)?;
+                self.store
+                    .cancel_content_uploads_for_inode(inode)
+                    .map_err(Self::map_err)?;
+                let (op_kind, payload) = if node.is_local_only_id() {
+                    (
+                        UploadOpKind::CreateFile,
+                        json!({
+                            "parent_inode": node.parent_inode.unwrap_or(ROOT_INODE),
+                            "name": node.name,
+                            "mime_type": node.mime_type,
+                            "total_size": size,
+                            "staging_path": staging_path.to_string_lossy(),
+                            "local_md5": md5_hex,
+                        }),
+                    )
+                } else {
+                    (
+                        UploadOpKind::UpdateContent,
+                        json!({
+                            "remote_id": node.remote_id,
+                            "name": node.name,
+                            "mime_type": node.mime_type,
+                            "total_size": size,
+                            "staging_path": staging_path.to_string_lossy(),
+                            "local_md5": md5_hex,
+                            "base_revision_id": node.revision_id,
+                            "base_md5": node.md5,
+                        }),
+                    )
+                };
+                self.store
+                    .enqueue_upload(inode, op_kind, &payload.to_string())
+                    .map_err(Self::map_err)?;
+                self.sync_notify.notify_one();
+            }
+        }
+        let updated = self.get_node_or_enoent(inode)?;
+        Ok(ReplyAttr {
+            ttl: DEFAULT_TTL,
+            attr: node_to_file_attr(&updated, self.uid, self.gid),
+        })
+    }
+
+    async fn readlink(&self, _req: Request, inode: Inode) -> fuse3::Result<ReplyData> {
+        let node = self.get_node_or_enoent(inode)?;
+        if node.kind != NodeKind::Shortcut {
+            return Err(Errno::from(libc::EINVAL));
+        }
+        let target = self.compute_shortcut_target(&node)?;
+        use std::os::unix::ffi::OsStrExt;
+        Ok(ReplyData {
+            data: Bytes::copy_from_slice(target.as_bytes()),
+        })
+    }
+
+    async fn opendir(&self, _req: Request, inode: Inode, _flags: u32) -> fuse3::Result<ReplyOpen> {
+        let node = self.get_node_or_enoent(inode)?;
+        if !node.kind.is_dir() {
+            return Err(Errno::from(libc::ENOTDIR));
+        }
+        Ok(ReplyOpen {
+            fh: self.alloc_fh(),
+            flags: 0,
+        })
+    }
+
+    async fn readdir<'a>(
+        &'a self,
+        _req: Request,
+        parent: Inode,
+        _fh: u64,
+        offset: i64,
+    ) -> fuse3::Result<ReplyDirectory<impl Stream<Item = fuse3::Result<DirectoryEntry>> + Send + 'a>>
+    {
+        let items: Vec<fuse3::Result<DirectoryEntry>> = self
+            .build_readdir_entries(parent, offset)?
+            .into_iter()
+            .map(Ok)
+            .collect();
+        Ok(ReplyDirectory {
+            entries: stream::iter(items),
+        })
+    }
+
+    async fn readdirplus<'a>(
+        &'a self,
+        _req: Request,
+        parent: Inode,
+        _fh: u64,
+        offset: u64,
+        _lock_owner: u64,
+    ) -> fuse3::Result<
+        ReplyDirectoryPlus<impl Stream<Item = fuse3::Result<DirectoryEntryPlus>> + Send + 'a>,
+    > {
+        let node = self.get_node_or_enoent(parent)?;
+        if !node.kind.is_dir() {
+            return Err(Errno::from(libc::ENOTDIR));
+        }
+        let parent_ino = node.parent_inode.unwrap_or(ROOT_INODE);
+        let parent_node = self.get_node_or_enoent(parent_ino)?;
+        let children = self.store.list_children(parent).map_err(Self::map_err)?;
+
+        let mut all = Vec::with_capacity(children.len() + 2);
+        all.push(DirectoryEntryPlus {
+            inode: node.inode,
+            generation: node.generation,
+            kind: FileType::Directory,
+            name: OsString::from("."),
+            offset: 1,
+            attr: node_to_file_attr(&node, self.uid, self.gid),
+            entry_ttl: DEFAULT_TTL,
+            attr_ttl: DEFAULT_TTL,
+        });
+        all.push(DirectoryEntryPlus {
+            inode: parent_node.inode,
+            generation: parent_node.generation,
+            kind: FileType::Directory,
+            name: OsString::from(".."),
+            offset: 2,
+            attr: node_to_file_attr(&parent_node, self.uid, self.gid),
+            entry_ttl: DEFAULT_TTL,
+            attr_ttl: DEFAULT_TTL,
+        });
+        for (idx, child) in children.into_iter().enumerate() {
+            let attr = node_to_file_attr(&child, self.uid, self.gid);
+            all.push(DirectoryEntryPlus {
+                inode: child.inode,
+                generation: child.generation,
+                kind: attr.kind,
+                name: OsString::from(child.display_name),
+                offset: (idx + 3) as i64,
+                attr,
+                entry_ttl: DEFAULT_TTL,
+                attr_ttl: DEFAULT_TTL,
+            });
+        }
+        let skip = offset as usize;
+        let items: Vec<fuse3::Result<DirectoryEntryPlus>> =
+            all.into_iter().skip(skip).map(Ok).collect();
+        Ok(ReplyDirectoryPlus {
+            entries: stream::iter(items),
+        })
+    }
+
+    async fn releasedir(
+        &self,
+        _req: Request,
+        _inode: Inode,
+        _fh: u64,
+        _flags: u32,
+    ) -> fuse3::Result<()> {
+        Ok(())
+    }
+
+    async fn open(&self, _req: Request, inode: Inode, flags: u32) -> fuse3::Result<ReplyOpen> {
+        let node = self.get_node_or_enoent(inode)?;
+        if node.kind.is_dir() {
+            return Err(Errno::from(libc::EISDIR));
+        }
+        let writable = is_write_flags(flags);
+        if writable {
+            self.check_writable_node(&node)?;
+        }
+
+        let mut dirty = false;
+        if writable && (flags as i32 & libc::O_TRUNC) != 0 {
+            self.cache.truncate(inode, 0).await.map_err(Self::map_err)?;
+            self.store
+                .update_node_size_mtime(inode, 0, Utc::now().timestamp())
+                .map_err(Self::map_err)?;
+            dirty = true;
+        }
+
+        self.cache.acquire_handle(inode, node.generation).await;
+        let fh = self.alloc_fh();
+        self.handles.lock().await.insert(
+            fh,
+            OpenHandle {
+                inode,
+                generation: node.generation,
+                writable,
+                dirty,
+                base_revision_id: node.revision_id.clone(),
+                base_md5: node.md5.clone(),
+            },
+        );
+        Ok(ReplyOpen { fh, flags: 0 })
+    }
+
+    async fn read(
+        &self,
+        _req: Request,
+        inode: Inode,
+        _fh: u64,
+        offset: u64,
+        size: u32,
+    ) -> fuse3::Result<ReplyData> {
+        let node = self.get_node_or_enoent(inode)?;
+        if node.kind == NodeKind::GoogleDocStub {
+            let stub = render_gdoc_desktop_stub(
+                &node.name,
+                &node.mime_type,
+                node.web_view_link.as_deref(),
+                &node.remote_id,
+            );
+            let start = (offset as usize).min(stub.len());
+            let end = start.saturating_add(size as usize).min(stub.len());
+            return Ok(ReplyData {
+                data: Bytes::copy_from_slice(&stub[start..end]),
+            });
+        }
+        let data = self
+            .cache
+            .read_at(inode, offset, size)
+            .await
+            .map_err(Self::map_err)?;
+        Ok(ReplyData { data })
+    }
+
+    async fn create(
+        &self,
+        _req: Request,
+        parent: Inode,
+        name: &OsStr,
+        _mode: u32,
+        flags: u32,
+    ) -> fuse3::Result<ReplyCreated> {
+        let parent_node = self.get_node_or_enoent(parent)?;
+        if !parent_node.kind.is_dir() {
+            return Err(Errno::from(libc::ENOTDIR));
+        }
+        self.check_writable_node(&parent_node)?;
+        let name_str = name.to_str().ok_or_else(|| Errno::from(libc::EINVAL))?;
+        if self
+            .store
+            .lookup_child(parent, name_str)
+            .map_err(Self::map_err)?
+            .is_some()
+        {
+            if (flags as i32 & libc::O_EXCL) != 0 {
+                return Err(Errno::from(libc::EEXIST));
+            }
+            return Err(Errno::from(libc::EEXIST));
+        }
+
+        let node = self
+            .store
+            .create_local_node(parent, name_str, NodeKind::File, "application/octet-stream")
+            .map_err(Self::map_err)?;
+        self.cache
+            .ensure_dirty_staging(node.inode, true)
+            .await
+            .map_err(Self::map_err)?;
+        self.cache.acquire_handle(node.inode, node.generation).await;
+
+        let fh = self.alloc_fh();
+        self.handles.lock().await.insert(
+            fh,
+            OpenHandle {
+                inode: node.inode,
+                generation: node.generation,
+                writable: true,
+                dirty: true,
+                base_revision_id: None,
+                base_md5: None,
+            },
+        );
+        Ok(ReplyCreated {
+            ttl: DEFAULT_TTL,
+            attr: node_to_file_attr(&node, self.uid, self.gid),
+            generation: node.generation,
+            fh,
+            flags: 0,
+        })
+    }
+
+    async fn write(
+        &self,
+        _req: Request,
+        inode: Inode,
+        fh: u64,
+        offset: u64,
+        data: &[u8],
+        _write_flags: u32,
+        _flags: u32,
+    ) -> fuse3::Result<ReplyWrite> {
+        let node = self.get_node_or_enoent(inode)?;
+        self.check_writable_node(&node)?;
+        {
+            let map = self.handles.lock().await;
+            if let Some(h) = map.get(&fh) {
+                if !h.writable {
+                    return Err(Errno::from(libc::EBADF));
+                }
+            }
+        }
+        let new_len = self
+            .cache
+            .write_at(inode, offset, data)
+            .await
+            .map_err(Self::map_err)?;
+        self.store
+            .update_node_size_mtime(inode, new_len, Utc::now().timestamp())
+            .map_err(Self::map_err)?;
+        {
+            let mut map = self.handles.lock().await;
+            if let Some(h) = map.get_mut(&fh) {
+                h.dirty = true;
+            }
+        }
+        Ok(ReplyWrite {
+            written: data.len() as u32,
+        })
+    }
+
+    async fn flush(
+        &self,
+        _req: Request,
+        _inode: Inode,
+        fh: u64,
+        _lock_owner: u64,
+    ) -> fuse3::Result<()> {
+        self.flush_handle_if_dirty(fh).await
+    }
+
+    async fn fsync(
+        &self,
+        _req: Request,
+        _inode: Inode,
+        fh: u64,
+        _datasync: bool,
+    ) -> fuse3::Result<()> {
+        self.flush_handle_if_dirty(fh).await
+    }
+
+    async fn release(
+        &self,
+        _req: Request,
+        inode: Inode,
+        fh: u64,
+        _flags: u32,
+        _lock_owner: u64,
+        _flush: bool,
+    ) -> fuse3::Result<()> {
+        let _ = self.flush_handle_if_dirty(fh).await;
+        let removed = self.handles.lock().await.remove(&fh);
+        let gen = removed.map(|h| h.generation).unwrap_or(1);
+        self.cache.release_handle(inode, gen).await;
+        Ok(())
+    }
+
+    async fn mkdir(
+        &self,
+        _req: Request,
+        parent: Inode,
+        name: &OsStr,
+        _mode: u32,
+        _umask: u32,
+    ) -> fuse3::Result<ReplyEntry> {
+        let parent_node = self.get_node_or_enoent(parent)?;
+        if !parent_node.kind.is_dir() {
+            return Err(Errno::from(libc::ENOTDIR));
+        }
+        self.check_writable_node(&parent_node)?;
+        let name_str = name.to_str().ok_or_else(|| Errno::from(libc::EINVAL))?;
+        if self
+            .store
+            .lookup_child(parent, name_str)
+            .map_err(Self::map_err)?
+            .is_some()
+        {
+            return Err(Errno::from(libc::EEXIST));
+        }
+
+        let node = self
+            .store
+            .create_local_node(
+                parent,
+                name_str,
+                NodeKind::Folder,
+                "application/vnd.google-apps.folder",
+            )
+            .map_err(Self::map_err)?;
+        let payload = json!({
+            "parent_inode": parent,
+            "name": node.name,
+        });
+        self.store
+            .enqueue_upload(node.inode, UploadOpKind::CreateFolder, &payload.to_string())
+            .map_err(Self::map_err)?;
+        self.sync_notify.notify_one();
+
+        Ok(ReplyEntry {
+            ttl: DEFAULT_TTL,
+            attr: node_to_file_attr(&node, self.uid, self.gid),
+            generation: node.generation,
+        })
+    }
+
+    async fn unlink(&self, _req: Request, parent: Inode, name: &OsStr) -> fuse3::Result<()> {
+        let parent_node = self.get_node_or_enoent(parent)?;
+        self.check_writable_node(&parent_node)?;
+        let name_str = name.to_str().ok_or_else(|| Errno::from(libc::ENOENT))?;
+        let target = self
+            .store
+            .lookup_child(parent, name_str)
+            .map_err(Self::map_err)?
+            .ok_or_else(|| Errno::from(libc::ENOENT))?;
+        if target.kind.is_dir() {
+            return Err(Errno::from(libc::EISDIR));
+        }
+        if target.read_only {
+            return Err(Errno::from(libc::EACCES));
+        }
+
+        self.store
+            .cancel_uploads_for_inode(target.inode)
+            .map_err(Self::map_err)?;
+        self.store
+            .trash_local_node(target.inode)
+            .map_err(Self::map_err)?;
+        self.cache.remove_dirty_staging(target.inode, target.generation);
+        if !target.is_local_only_id() {
+            let payload = json!({ "remote_id": target.remote_id });
+            self.store
+                .enqueue_upload(target.inode, UploadOpKind::Trash, &payload.to_string())
+                .map_err(Self::map_err)?;
+            self.sync_notify.notify_one();
+        }
+        Ok(())
+    }
+
+    async fn rmdir(&self, _req: Request, parent: Inode, name: &OsStr) -> fuse3::Result<()> {
+        let parent_node = self.get_node_or_enoent(parent)?;
+        self.check_writable_node(&parent_node)?;
+        let name_str = name.to_str().ok_or_else(|| Errno::from(libc::ENOENT))?;
+        let target = self
+            .store
+            .lookup_child(parent, name_str)
+            .map_err(Self::map_err)?
+            .ok_or_else(|| Errno::from(libc::ENOENT))?;
+        if !target.kind.is_dir() {
+            return Err(Errno::from(libc::ENOTDIR));
+        }
+        if target.kind == NodeKind::VirtualFolder || target.read_only {
+            return Err(Errno::from(libc::EACCES));
+        }
+        if !self
+            .store
+            .list_children(target.inode)
+            .map_err(Self::map_err)?
+            .is_empty()
+        {
+            return Err(Errno::from(libc::ENOTEMPTY));
+        }
+
+        self.store
+            .cancel_uploads_for_inode(target.inode)
+            .map_err(Self::map_err)?;
+        self.store
+            .trash_local_node(target.inode)
+            .map_err(Self::map_err)?;
+        if !target.is_local_only_id() {
+            let payload = json!({ "remote_id": target.remote_id });
+            self.store
+                .enqueue_upload(target.inode, UploadOpKind::Trash, &payload.to_string())
+                .map_err(Self::map_err)?;
+            self.sync_notify.notify_one();
+        }
+        Ok(())
+    }
+
+    async fn rename(
+        &self,
+        _req: Request,
+        parent: Inode,
+        name: &OsStr,
+        new_parent: Inode,
+        new_name: &OsStr,
+    ) -> fuse3::Result<()> {
+        let old_parent_node = self.get_node_or_enoent(parent)?;
+        let new_parent_node = self.get_node_or_enoent(new_parent)?;
+        self.check_writable_node(&old_parent_node)?;
+        self.check_writable_node(&new_parent_node)?;
+
+        let name_str = name.to_str().ok_or_else(|| Errno::from(libc::ENOENT))?;
+        let new_name_str = new_name.to_str().ok_or_else(|| Errno::from(libc::EINVAL))?;
+        let node = self
+            .store
+            .lookup_child(parent, name_str)
+            .map_err(Self::map_err)?
+            .ok_or_else(|| Errno::from(libc::ENOENT))?;
+        if node.read_only || node.kind == NodeKind::VirtualFolder {
+            return Err(Errno::from(libc::EACCES));
+        }
+
+        // Handle POSIX atomic replace if target exists.
+        if let Some(existing) = self
+            .store
+            .lookup_child(new_parent, new_name_str)
+            .map_err(Self::map_err)?
+        {
+            if existing.inode != node.inode {
+                if existing.kind.is_dir()
+                    && !self
+                        .store
+                        .list_children(existing.inode)
+                        .map_err(Self::map_err)?
+                        .is_empty()
+                {
+                    return Err(Errno::from(libc::ENOTEMPTY));
+                }
+                self.store
+                    .cancel_uploads_for_inode(existing.inode)
+                    .map_err(Self::map_err)?;
+                self.store
+                    .trash_local_node(existing.inode)
+                    .map_err(Self::map_err)?;
+                if !existing.is_local_only_id() {
+                    let payload = json!({ "remote_id": existing.remote_id });
+                    self.store
+                        .enqueue_upload(existing.inode, UploadOpKind::Trash, &payload.to_string())
+                        .map_err(Self::map_err)?;
+                }
+            }
+        }
+
+        self.store
+            .rename_local_node(node.inode, new_parent, new_name_str)
+            .map_err(Self::map_err)?;
+
+        if !node.is_local_only_id() {
+            let payload = json!({
+                "remote_id": node.remote_id,
+                "new_name": new_name_str,
+                "old_parent_inode": parent,
+                "new_parent_inode": new_parent,
+            });
+            self.store
+                .enqueue_upload(node.inode, UploadOpKind::RenameMove, &payload.to_string())
+                .map_err(Self::map_err)?;
+            self.sync_notify.notify_one();
+        }
+        Ok(())
+    }
+
+    async fn rename2(
+        &self,
+        req: Request,
+        parent: Inode,
+        name: &OsStr,
+        new_parent: Inode,
+        new_name: &OsStr,
+        flags: u32,
+    ) -> fuse3::Result<()> {
+        if flags != 0 {
+            return Err(Errno::from(libc::EINVAL));
+        }
+        self.rename(req, parent, name, new_parent, new_name).await
+    }
+
+    async fn statfs(&self, _req: Request, _inode: Inode) -> fuse3::Result<ReplyStatFs> {
+        let meta = self.store.sync_meta().map_err(Self::map_err)?;
+        let bsize = 4096u64;
+        let total_bytes = meta
+            .as_ref()
+            .and_then(|m| m.quota_limit)
+            .unwrap_or(100 * 1024 * 1024 * 1024);
+        let used_bytes = meta.as_ref().map(|m| m.quota_usage).unwrap_or(0);
+        let blocks = total_bytes.div_ceil(bsize);
+        let used_blocks = used_bytes.div_ceil(bsize);
+        let free_blocks = blocks.saturating_sub(used_blocks);
+        Ok(ReplyStatFs {
+            blocks,
+            bfree: free_blocks,
+            bavail: free_blocks,
+            files: 1_000_000,
+            ffree: 999_000,
+            bsize: bsize as u32,
+            namelen: 255,
+            frsize: bsize as u32,
+        })
+    }
+}
