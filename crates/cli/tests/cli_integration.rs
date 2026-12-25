@@ -57,6 +57,7 @@ async fn cli_commands_drive_live_daemon() {
         poll_interval_secs: 60,
         cache_high_watermark_bytes: 1024 * 1024,
         cache_low_watermark_bytes: 512 * 1024,
+        vfs_backend: Default::default(),
         accounts: vec![AccountConfig {
             id: "acc1".into(),
             email: "u@example.com".into(),

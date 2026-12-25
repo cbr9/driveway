@@ -9,7 +9,7 @@ use uuid::Uuid;
 
 use drivevfs_core::disambiguate::{disambiguate_siblings, sanitize_name, SiblingEntry};
 use drivevfs_core::error::{CoreError, CoreResult};
-use drivevfs_core::gdoc::render_gdoc_desktop_stub;
+use drivevfs_core::gdoc::render_native_gdoc_stub;
 use drivevfs_core::model::{
     ConflictRecord, ConflictStatus, LocalState, NodeKind, RemoteNode, SharedDrive,
     FIRST_DYNAMIC_INODE, ROOT_INODE, SHARED_DRIVES_DIR_NAME, SHARED_DRIVES_REMOTE_ID,
@@ -1309,12 +1309,27 @@ impl Store {
         op_kind: UploadOpKind,
         payload_json: &str,
     ) -> CoreResult<i64> {
+        self.enqueue_upload_delayed(inode, op_kind, payload_json, 0)
+    }
+
+    pub fn enqueue_upload_delayed(
+        &self,
+        inode: u64,
+        op_kind: UploadOpKind,
+        payload_json: &str,
+        delay_secs: i64,
+    ) -> CoreResult<i64> {
         let now = Utc::now().timestamp();
+        let next_retry_at = if delay_secs > 0 {
+            now + delay_secs
+        } else {
+            0
+        };
         let conn = self.lock();
         conn.execute(
             "INSERT INTO upload_queue (inode, op_kind, payload_json, next_retry_at, created_at)
-             VALUES (?1, ?2, ?3, 0, ?4)",
-            params![inode as i64, op_kind.as_str(), payload_json, now],
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![inode as i64, op_kind.as_str(), payload_json, next_retry_at, now],
         )
         .map_err(db_err)?;
         Ok(conn.last_insert_rowid())
@@ -1614,7 +1629,7 @@ fn alloc_inode(tx: &Transaction<'_>) -> CoreResult<u64> {
 
 fn effective_node_size(node: &RemoteNode) -> u64 {
     if node.kind == NodeKind::GoogleDocStub {
-        render_gdoc_desktop_stub(
+        render_native_gdoc_stub(
             &node.name,
             &node.mime_type,
             node.web_view_link.as_deref(),
@@ -1957,5 +1972,21 @@ mod tests {
         assert_eq!(retry.upload_uri.as_deref(), Some("https://upload/session/1"));
         s.complete_upload(job_id).unwrap();
         assert!(s.list_pending_uploads().unwrap().is_empty());
+    }
+
+    #[test]
+    fn enqueue_upload_delayed_defers_visibility() {
+        let s = test_store();
+        let local = s
+            .create_local_node(ROOT_INODE, "debounced.txt", NodeKind::File, "text/plain")
+            .unwrap();
+        let now = Utc::now().timestamp();
+        let job_id = s
+            .enqueue_upload_delayed(local.inode, UploadOpKind::UpdateContent, "{}", 5)
+            .unwrap();
+        assert!(s.peek_due_upload(now).unwrap().is_none());
+        let due = s.peek_due_upload(now + 10).unwrap().unwrap();
+        assert_eq!(due.id, job_id);
+        assert!(due.next_retry_at >= now + 5);
     }
 }

@@ -74,6 +74,33 @@ fn default_poll_interval() -> u64 {
     DEFAULT_POLL_INTERVAL_SECS
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VfsBackend {
+    #[default]
+    Auto,
+    Fuse3,
+    Nfs,
+}
+
+impl VfsBackend {
+    pub const fn resolve(self) -> Self {
+        match self {
+            Self::Auto => {
+                #[cfg(target_os = "macos")]
+                {
+                    Self::Nfs
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    Self::Fuse3
+                }
+            }
+            other => other,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default = "default_cache_dir")]
@@ -93,6 +120,8 @@ pub struct Config {
     #[serde(default = "default_poll_interval")]
     pub poll_interval_secs: u64,
     #[serde(default)]
+    pub vfs_backend: VfsBackend,
+    #[serde(default)]
     pub accounts: Vec<AccountConfig>,
 }
 
@@ -107,6 +136,7 @@ impl Default for Config {
             chunk_size_bytes: DEFAULT_CHUNK_SIZE_BYTES,
             upload_chunk_bytes: DEFAULT_UPLOAD_CHUNK_BYTES,
             poll_interval_secs: DEFAULT_POLL_INTERVAL_SECS,
+            vfs_backend: VfsBackend::default(),
             accounts: Vec::new(),
         }
     }
@@ -252,5 +282,22 @@ mod tests {
             ..Config::default()
         };
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn vfs_backend_roundtrip_and_resolve() {
+        let cfg = Config {
+            vfs_backend: VfsBackend::Nfs,
+            ..Config::default()
+        };
+        let toml_text = toml::to_string(&cfg).unwrap();
+        let parsed: Config = toml::from_str(&toml_text).unwrap();
+        assert_eq!(parsed.vfs_backend, VfsBackend::Nfs);
+        assert_eq!(VfsBackend::Fuse3.resolve(), VfsBackend::Fuse3);
+        assert_eq!(VfsBackend::Nfs.resolve(), VfsBackend::Nfs);
+        #[cfg(target_os = "macos")]
+        assert_eq!(VfsBackend::Auto.resolve(), VfsBackend::Nfs);
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(VfsBackend::Auto.resolve(), VfsBackend::Fuse3);
     }
 }
