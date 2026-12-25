@@ -239,10 +239,7 @@ pub fn update(state: &mut GuiState, message: Message) -> Task<Message> {
         }
         Message::OpenMountFolder => {
             if let Some(acc) = state.active_account_status() {
-                match std::process::Command::new("xdg-open")
-                    .arg(&acc.mount_point)
-                    .spawn()
-                {
+                match drivevfs_core::platform::open_with_system(&acc.mount_point) {
                     Ok(_) => {
                         state.status_banner = format!("Opened {}", acc.mount_point);
                         state.banner_is_error = false;
