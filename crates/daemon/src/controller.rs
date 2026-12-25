@@ -4,13 +4,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use fuse3::raw::MountHandle;
 use tokio::sync::{broadcast, Mutex, Notify};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use drivevfs_cache::BlockCache;
-use drivevfs_core::config::{AccountConfig, Config};
+use drivevfs_core::config::{AccountConfig, Config, VfsBackend};
 use drivevfs_core::credentials::{CredentialStore, FileCredentialStore};
 use drivevfs_core::error::{CoreError, CoreResult};
 use drivevfs_core::provider::CloudProvider;
@@ -23,18 +22,21 @@ use drivevfs_provider_gdrive::{
 };
 use drivevfs_store::Store;
 use drivevfs_sync::{SyncEngine, SyncEvent, TransferTracker};
-use drivevfs_vfs::{mount_unprivileged, DriveFs};
+use drivevfs_vfs::{mount_vfs, DriveNfs, VfsMountHandle};
 
 pub struct AccountRuntime {
     pub account_id: String,
     pub mount_point: PathBuf,
     pub read_only: bool,
+    pub vfs_backend: VfsBackend,
+    pub uid: u32,
+    pub gid: u32,
     pub store: Store,
     pub cache: Arc<BlockCache>,
     pub engine: Arc<SyncEngine>,
-    pub fs: DriveFs,
+    pub fs: DriveNfs,
     pub sync_notify: Arc<Notify>,
-    mount_handle: Mutex<Option<MountHandle>>,
+    mount_handle: Mutex<Option<VfsMountHandle>>,
 }
 
 pub struct DaemonController {
@@ -140,8 +142,21 @@ impl DaemonController {
     pub async fn mount_all(&self) -> CoreResult<()> {
         for id in &self.ordered_ids {
             if let Some(rt) = self.accounts.get(id) {
-                info!(account = %id, mount_point = ?rt.mount_point, "mounting fuse3 filesystem");
-                let handle = mount_unprivileged(rt.fs.clone(), &rt.mount_point, rt.read_only).await?;
+                info!(
+                    account = %id,
+                    mount_point = ?rt.mount_point,
+                    backend = ?rt.vfs_backend.resolve(),
+                    "mounting vfs filesystem"
+                );
+                let handle = mount_vfs(
+                    rt.vfs_backend,
+                    rt.fs.clone(),
+                    &rt.mount_point,
+                    rt.read_only,
+                    rt.uid,
+                    rt.gid,
+                )
+                .await?;
                 *rt.mount_handle.lock().await = Some(handle);
             }
         }
@@ -152,7 +167,7 @@ impl DaemonController {
         for id in &self.ordered_ids {
             if let Some(rt) = self.accounts.get(id) {
                 if let Some(handle) = rt.mount_handle.lock().await.take() {
-                    info!(account = %id, mount_point = ?rt.mount_point, "unmounting fuse3 filesystem");
+                    info!(account = %id, mount_point = ?rt.mount_point, "unmounting vfs filesystem");
                     if let Err(e) = handle.unmount().await {
                         warn!(account = %id, error = %e, "unmount error");
                     }
@@ -221,7 +236,7 @@ fn build_account_runtime(
         sync_notify.clone(),
         tracker,
     ));
-    let fs = DriveFs::new(
+    let fs = DriveNfs::new(
         store.clone(),
         cache.clone(),
         sync_notify.clone(),
@@ -234,6 +249,9 @@ fn build_account_runtime(
         account_id: acc.id.clone(),
         mount_point: acc.mount_point.clone(),
         read_only: acc.read_only,
+        vfs_backend: cfg.vfs_backend,
+        uid,
+        gid,
         store,
         cache,
         engine,

@@ -8,8 +8,8 @@ use drivevfs_daemon::DaemonController;
 use drivevfs_ipc::{IpcClient, IpcServer};
 use drivevfs_mock_gdrive::MockGDriveServer;
 use drivevfs_provider_gdrive::RetryPolicy;
-use fuse3::raw::{Filesystem, Request};
-use std::ffi::OsStr;
+use nfsserve::nfs::{filename3, sattr3, set_size3};
+use nfsserve::vfs::NFSFileSystem;
 use tokio_util::sync::CancellationToken;
 
 #[tokio::test]
@@ -146,26 +146,22 @@ async fn multi_account_daemon_serves_all_ipc_operations() {
     );
 
     // Trigger conflict and resolve via IPC
-    let req = Request::default();
-    let alpha = p_rt
+    let alpha_id = p_rt
         .fs
-        .lookup(req, ROOT_INODE, OsStr::new("alpha.txt"))
-        .await
-        .unwrap();
-    let oh = p_rt
-        .fs
-        .open(req, alpha.attr.ino, (libc::O_RDWR | libc::O_TRUNC) as u32)
+        .lookup(ROOT_INODE, &filename3::from(b"alpha.txt".as_slice()))
         .await
         .unwrap();
     p_rt.fs
-        .write(req, alpha.attr.ino, oh.fh, 0, b"local", 0, 0)
+        .setattr(
+            alpha_id,
+            sattr3 {
+                size: set_size3::size(0),
+                ..Default::default()
+            },
+        )
         .await
         .unwrap();
-    p_rt.fs.flush(req, alpha.attr.ino, oh.fh, 0).await.unwrap();
-    p_rt.fs
-        .release(req, alpha.attr.ino, oh.fh, 0, 0, true)
-        .await
-        .unwrap();
+    p_rt.fs.write(alpha_id, 0, b"local").await.unwrap();
     srv1.mutate_remote_file("a1", b"remote".to_vec());
     client.sync_now(Some("personal".into())).await.unwrap();
 
