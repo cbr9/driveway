@@ -1,0 +1,19 @@
+[package]
+name = "drivevfs-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "drivevfs-gui"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+drivevfs-core.workspace = true
+drivevfs-ipc.workspace = true
+iced.workspace = true
+ksni.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
