@@ -54,9 +54,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let initial_sock = sock.clone();
-    iced::application("drivevfs", app::update, app::view)
+    iced::application("drivevfs — Cloud Storage", app::update, app::view)
         .subscription(app::subscription)
         .theme(app::theme)
+        .window(iced::window::Settings {
+            size: iced::Size::new(1040.0, 680.0),
+            min_size: Some(iced::Size::new(780.0, 520.0)),
+            ..Default::default()
+        })
         .centered()
         .run_with(move || {
             let st = GuiState::new(initial_sock);

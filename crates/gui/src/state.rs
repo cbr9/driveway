@@ -1,7 +1,9 @@
 use std::path::PathBuf;
 
-use drivevfs_core::model::{ConflictRecord, ConflictResolution, TransferStatus};
+use drivevfs_core::model::{ConflictRecord, ConflictResolution, LocalState, TransferStatus};
 use drivevfs_ipc::{AccountStatus, CacheStatsReport, NodeSummary, PruneResult};
+
+use crate::theme::ThemeMode;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -9,6 +11,35 @@ pub enum Tab {
     Activity,
     Conflicts,
     Settings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileFilter {
+    All,
+    Pinned,
+    Cached,
+    CloudOnly,
+    Dirty,
+}
+
+impl FileFilter {
+    pub const ALL: &'static [Self] = &[
+        Self::All,
+        Self::Pinned,
+        Self::Cached,
+        Self::CloudOnly,
+        Self::Dirty,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Pinned => "Pinned",
+            Self::Cached => "Cached",
+            Self::CloudOnly => "Cloud Only",
+            Self::Dirty => "Dirty",
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -37,7 +68,17 @@ pub enum Message {
     HighMbChanged(String),
     LowMbChanged(String),
     ApplyCacheLimits,
+    ApplyPresetLimits {
+        high_mb: u64,
+        low_mb: u64,
+    },
     PruneCache,
+    SetTheme(ThemeMode),
+    ToggleTheme,
+    SearchChanged(String),
+    ClearSearch,
+    SetFileFilter(FileFilter),
+    OpenMountFolder,
     ActionDone(Result<String, String>),
     Pruned(Result<PruneResult, String>),
     Tick,
@@ -47,16 +88,20 @@ pub enum Message {
 pub struct GuiState {
     pub socket_path: PathBuf,
     pub tab: Tab,
+    pub theme_mode: ThemeMode,
     pub accounts: Vec<AccountStatus>,
     pub selected_account: Option<String>,
     pub current_path: String,
     pub entries: Vec<NodeSummary>,
+    pub search_query: String,
+    pub file_filter: FileFilter,
     pub transfers: Vec<TransferStatus>,
     pub conflicts: Vec<ConflictRecord>,
     pub cache_stats: Vec<CacheStatsReport>,
     pub high_mb_input: String,
     pub low_mb_input: String,
     pub status_banner: String,
+    pub banner_is_error: bool,
     pub connected: bool,
 }
 
@@ -65,16 +110,20 @@ impl GuiState {
         Self {
             socket_path,
             tab: Tab::Files,
+            theme_mode: ThemeMode::Dark,
             accounts: Vec::new(),
             selected_account: None,
             current_path: "/".into(),
             entries: Vec::new(),
+            search_query: String::new(),
+            file_filter: FileFilter::All,
             transfers: Vec::new(),
             conflicts: Vec::new(),
             cache_stats: Vec::new(),
             high_mb_input: "5120".into(),
             low_mb_input: "4096".into(),
             status_banner: "Connecting to drivevfsd…".into(),
+            banner_is_error: false,
             connected: false,
         }
     }
@@ -85,6 +134,33 @@ impl GuiState {
             .iter()
             .find(|a| sel == Some(a.account_id.as_str()))
             .or_else(|| self.accounts.first())
+    }
+
+    pub fn active_cache_stats(&self) -> Option<&CacheStatsReport> {
+        let sel = self.selected_account.as_deref();
+        self.cache_stats
+            .iter()
+            .find(|c| sel == Some(c.account_id.as_str()))
+            .or_else(|| self.cache_stats.first())
+    }
+
+    pub fn filtered_entries(&self) -> Vec<&NodeSummary> {
+        let needle = self.search_query.trim().to_ascii_lowercase();
+        self.entries
+            .iter()
+            .filter(|e| {
+                let matches_query =
+                    needle.is_empty() || e.name.to_ascii_lowercase().contains(&needle);
+                let matches_filter = match self.file_filter {
+                    FileFilter::All => true,
+                    FileFilter::Pinned => e.pinned,
+                    FileFilter::Cached => e.local_state == LocalState::Cached,
+                    FileFilter::CloudOnly => e.local_state == LocalState::CloudOnly,
+                    FileFilter::Dirty => e.dirty || e.local_state == LocalState::Dirty,
+                };
+                matches_query && matches_filter
+            })
+            .collect()
     }
 
     pub fn parse_cache_limits(&self) -> Result<(u64, u64), String> {
@@ -107,12 +183,21 @@ impl GuiState {
     pub fn apply_pure(&mut self, msg: &Message) {
         match msg {
             Message::SwitchTab(tab) => self.tab = *tab,
+            Message::SetTheme(mode) => self.theme_mode = *mode,
+            Message::ToggleTheme => {
+                self.theme_mode = match self.theme_mode {
+                    ThemeMode::Dark => ThemeMode::Light,
+                    ThemeMode::Light => ThemeMode::Dark,
+                };
+            }
             Message::SelectAccount(id) => {
                 self.selected_account = Some(id.clone());
                 self.current_path = "/".into();
+                self.search_query.clear();
             }
             Message::NavigateDir(path) => {
                 self.current_path = path.clone();
+                self.search_query.clear();
             }
             Message::NavigateUp => {
                 if self.current_path != "/" {
@@ -126,7 +211,15 @@ impl GuiState {
                     } else {
                         self.current_path = "/".into();
                     }
+                    self.search_query.clear();
                 }
+            }
+            Message::SearchChanged(q) => self.search_query = q.clone(),
+            Message::ClearSearch => self.search_query.clear(),
+            Message::SetFileFilter(f) => self.file_filter = *f,
+            Message::ApplyPresetLimits { high_mb, low_mb } => {
+                self.high_mb_input = high_mb.to_string();
+                self.low_mb_input = low_mb.to_string();
             }
             Message::StatusLoaded(Ok(accounts)) => {
                 self.connected = true;
@@ -138,17 +231,20 @@ impl GuiState {
                     || self.status_banner.starts_with("Disconnected")
                 {
                     self.status_banner = format!("Connected ({} account(s))", accounts.len());
+                    self.banner_is_error = false;
                 }
             }
             Message::StatusLoaded(Err(e)) => {
                 self.connected = false;
                 self.status_banner = format!("Disconnected: {e}");
+                self.banner_is_error = true;
             }
             Message::DirLoaded(Ok(entries)) => {
                 self.entries = entries.clone();
             }
             Message::DirLoaded(Err(e)) => {
                 self.status_banner = format!("Directory error: {e}");
+                self.banner_is_error = true;
             }
             Message::TransfersLoaded(Ok(t)) => {
                 self.transfers = t.clone();
@@ -169,15 +265,26 @@ impl GuiState {
             }
             Message::HighMbChanged(v) => self.high_mb_input = v.clone(),
             Message::LowMbChanged(v) => self.low_mb_input = v.clone(),
-            Message::ActionDone(Ok(text)) => self.status_banner = text.clone(),
-            Message::ActionDone(Err(e)) => self.status_banner = format!("Error: {e}"),
+            Message::ActionDone(Ok(text)) => {
+                self.status_banner = text.clone();
+                self.banner_is_error = false;
+            }
+            Message::ActionDone(Err(e)) => {
+                self.status_banner = format!("Error: {e}");
+                self.banner_is_error = true;
+            }
             Message::Pruned(Ok(r)) => {
                 self.status_banner = format!(
-                    "Pruned {} bytes ({} chunks)",
-                    r.freed_bytes, r.removed_chunks
+                    "Pruned {} ({} chunks)",
+                    crate::format::format_bytes(r.freed_bytes),
+                    r.removed_chunks
                 );
+                self.banner_is_error = false;
             }
-            Message::Pruned(Err(e)) => self.status_banner = format!("Prune failed: {e}"),
+            Message::Pruned(Err(e)) => {
+                self.status_banner = format!("Prune failed: {e}");
+                self.banner_is_error = true;
+            }
             _ => {}
         }
     }
@@ -186,6 +293,21 @@ impl GuiState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use drivevfs_core::model::NodeKind;
+
+    fn sample_node(name: &str, state: LocalState, pinned: bool, dirty: bool) -> NodeSummary {
+        NodeSummary {
+            inode: 1,
+            name: name.into(),
+            path: format!("/{name}"),
+            kind: NodeKind::File,
+            size: 1024,
+            local_state: state,
+            pinned,
+            dirty,
+            read_only: false,
+        }
+    }
 
     #[test]
     fn validates_cache_limits_and_navigation() {
@@ -193,7 +315,9 @@ mod tests {
         st.apply_pure(&Message::SwitchTab(Tab::Settings));
         assert_eq!(st.tab, Tab::Settings);
 
+        st.apply_pure(&Message::SearchChanged("report".into()));
         st.apply_pure(&Message::NavigateDir("/Projects/Rust/src".into()));
+        assert!(st.search_query.is_empty());
         st.apply_pure(&Message::NavigateUp);
         assert_eq!(st.current_path, "/Projects/Rust");
         st.apply_pure(&Message::NavigateUp);
@@ -230,9 +354,67 @@ mod tests {
             cached_bytes: 0,
         }])));
         assert!(st.connected);
+        assert!(!st.banner_is_error);
         assert_eq!(st.selected_account.as_deref(), Some("personal"));
         st.apply_pure(&Message::StatusLoaded(Err("down".into())));
         assert!(!st.connected);
+        assert!(st.banner_is_error);
         assert!(st.status_banner.contains("Disconnected"));
+    }
+
+    #[test]
+    fn filters_entries_by_search_and_state() {
+        let mut st = GuiState::new(PathBuf::from("/tmp/d.sock"));
+        st.entries = vec![
+            sample_node("Roadmap.pdf", LocalState::Pinned, true, false),
+            sample_node("cache.bin", LocalState::Cached, false, false),
+            sample_node("Archive.zip", LocalState::CloudOnly, false, false),
+            sample_node("Draft.md", LocalState::Dirty, false, true),
+        ];
+
+        assert_eq!(st.filtered_entries().len(), 4);
+
+        st.apply_pure(&Message::SetFileFilter(FileFilter::Pinned));
+        assert_eq!(
+            st.filtered_entries()
+                .iter()
+                .map(|e| e.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Roadmap.pdf"]
+        );
+
+        st.apply_pure(&Message::SetFileFilter(FileFilter::Cached));
+        assert_eq!(st.filtered_entries()[0].name, "cache.bin");
+
+        st.apply_pure(&Message::SetFileFilter(FileFilter::CloudOnly));
+        assert_eq!(st.filtered_entries()[0].name, "Archive.zip");
+
+        st.apply_pure(&Message::SetFileFilter(FileFilter::Dirty));
+        assert_eq!(st.filtered_entries()[0].name, "Draft.md");
+
+        st.apply_pure(&Message::SetFileFilter(FileFilter::All));
+        st.apply_pure(&Message::SearchChanged("ROAD".into()));
+        assert_eq!(st.filtered_entries().len(), 1);
+        assert_eq!(st.filtered_entries()[0].name, "Roadmap.pdf");
+
+        st.apply_pure(&Message::ClearSearch);
+        assert_eq!(st.filtered_entries().len(), 4);
+    }
+
+    #[test]
+    fn toggles_theme_and_applies_presets() {
+        let mut st = GuiState::new(PathBuf::from("/tmp/d.sock"));
+        assert_eq!(st.theme_mode, ThemeMode::Dark);
+        st.apply_pure(&Message::ToggleTheme);
+        assert_eq!(st.theme_mode, ThemeMode::Light);
+        st.apply_pure(&Message::SetTheme(ThemeMode::Dark));
+        assert_eq!(st.theme_mode, ThemeMode::Dark);
+
+        st.apply_pure(&Message::ApplyPresetLimits {
+            high_mb: 10240,
+            low_mb: 8192,
+        });
+        assert_eq!(st.high_mb_input, "10240");
+        assert_eq!(st.low_mb_input, "8192");
     }
 }
