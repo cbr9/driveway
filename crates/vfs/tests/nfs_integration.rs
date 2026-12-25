@@ -220,6 +220,31 @@ async fn readonly_enforcement_and_writeback_ops() {
 }
 
 #[tokio::test]
+async fn create_empty_file_enqueues_upload() {
+    let (_dir, _srv, store, _cache, nfs) = setup_nfs().await;
+
+    let (created_id, attr) = nfs
+        .create(ROOT_INODE, &fname("empty1.txt"), sattr3::default())
+        .await
+        .unwrap();
+    assert_eq!(attr.size, 0);
+
+    let excl_id = nfs
+        .create_exclusive(ROOT_INODE, &fname("empty2.txt"))
+        .await
+        .unwrap();
+
+    let jobs = store.list_pending_uploads().unwrap();
+    assert_eq!(jobs.len(), 2);
+    assert!(jobs
+        .iter()
+        .any(|j| j.inode == created_id && j.op_kind == UploadOpKind::CreateFile));
+    assert!(jobs
+        .iter()
+        .any(|j| j.inode == excl_id && j.op_kind == UploadOpKind::CreateFile));
+}
+
+#[tokio::test]
 async fn nfs_loopback_server_binds_ephemeral_port_and_shuts_down() {
     let (_dir, _srv, _store, _cache, nfs) = setup_nfs().await;
     let handle = start_nfs_server(nfs, 0).await.unwrap();

@@ -427,6 +427,9 @@ impl NFSFileSystem for DriveNfs {
             }
         }
         let updated = self.get_node_or_noent(node.inode)?;
+        self.finalize_and_enqueue_content(&updated, None, None)
+            .await?;
+        let updated = self.get_node_or_noent(node.inode)?;
         Ok((updated.inode, node_to_fattr3(&updated, self.uid, self.gid)))
     }
 
@@ -457,6 +460,8 @@ impl NFSFileSystem for DriveNfs {
             .ensure_dirty_staging(node.inode, true)
             .await
             .map_err(Self::map_err)?;
+        self.finalize_and_enqueue_content(&node, None, None)
+            .await?;
         Ok(node.inode)
     }
 
