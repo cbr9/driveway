@@ -365,6 +365,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "drivevfs-ipc"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "drivevfs-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "drivevfs-mock-gdrive"
 version = "0.1.0"
 dependencies = [

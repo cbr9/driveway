@@ -1,0 +1,142 @@
+use serde::{Deserialize, Serialize};
+
+use drivevfs_core::model::{
+    ConflictRecord, ConflictResolution, ConflictStatus, LocalState, NodeKind, TransferStatus,
+};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccountStatus {
+    pub account_id: String,
+    pub email: String,
+    pub mount_point: String,
+    pub online: bool,
+    pub paused: bool,
+    pub syncing: bool,
+    pub last_sync_at: Option<i64>,
+    pub last_error: Option<String>,
+    pub quota_limit: Option<u64>,
+    pub quota_usage: u64,
+    pub pending_uploads: usize,
+    pub open_conflicts: usize,
+    pub cached_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeSummary {
+    pub inode: u64,
+    pub name: String,
+    pub path: String,
+    pub kind: NodeKind,
+    pub size: u64,
+    pub local_state: LocalState,
+    pub pinned: bool,
+    pub dirty: bool,
+    pub read_only: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CacheStatsReport {
+    pub account_id: String,
+    pub total_bytes: u64,
+    pub chunk_count: u64,
+    pub pinned_bytes: u64,
+    pub dirty_bytes: u64,
+    pub evictable_bytes: u64,
+    pub high_watermark_bytes: u64,
+    pub low_watermark_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PruneResult {
+    pub freed_bytes: u64,
+    pub removed_chunks: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum IpcRequest {
+    Ping,
+    Status {
+        account_id: Option<String>,
+    },
+    ListDir {
+        account_id: Option<String>,
+        path: String,
+    },
+    Pin {
+        account_id: Option<String>,
+        path: String,
+        recursive: bool,
+    },
+    Unpin {
+        account_id: Option<String>,
+        path: String,
+        recursive: bool,
+    },
+    Transfers {
+        account_id: Option<String>,
+    },
+    Conflicts {
+        account_id: Option<String>,
+    },
+    ResolveConflict {
+        account_id: Option<String>,
+        conflict_id: i64,
+        resolution: ConflictResolution,
+    },
+    CacheStats {
+        account_id: Option<String>,
+    },
+    CachePrune {
+        account_id: Option<String>,
+        target_bytes: Option<u64>,
+    },
+    SetCacheLimits {
+        high_watermark_bytes: u64,
+        low_watermark_bytes: u64,
+    },
+    SyncNow {
+        account_id: Option<String>,
+    },
+    SetPaused {
+        account_id: Option<String>,
+        paused: bool,
+    },
+    SubscribeEvents,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum IpcResponse {
+    Pong,
+    Ok,
+    Error { message: String },
+    Status { accounts: Vec<AccountStatus> },
+    DirListing { entries: Vec<NodeSummary> },
+    PinnedCount { affected_files: usize },
+    Transfers { transfers: Vec<TransferStatus> },
+    Conflicts { conflicts: Vec<ConflictRecord> },
+    CacheStats { stats: Vec<CacheStatsReport> },
+    Pruned(PruneResult),
+    Subscribed,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum IpcEvent {
+    StatusChanged {
+        account_id: String,
+        online: bool,
+        paused: bool,
+        syncing: bool,
+    },
+    TransferUpdated(TransferStatus),
+    TransferRemoved {
+        id: String,
+    },
+    ConflictDetected(ConflictRecord),
+    ConflictResolved {
+        conflict_id: i64,
+        status: ConflictStatus,
+    },
+}
