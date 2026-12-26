@@ -21,6 +21,7 @@ license = "Apache-2.0"
 authors = ["drivevfs contributors"]
 
 [workspace.dependencies]
+async-channel = "2"
 async-trait = "0.1"
 axum = "0.8"
 base64 = "0.22"
@@ -30,8 +31,9 @@ clap = { version = "4", features = ["derive"] }
 dirs = "5"
 fuse3 = { version = "0.10", features = ["tokio-runtime", "unprivileged"] }
 futures-util = "0.3"
-iced = { version = "0.13", default-features = false, features = ["tiny-skia", "tokio", "fira-sans", "auto-detect-theme", "svg"] }
+gtk4 = { version = "0.11", features = ["v4_14"] }
 ksni = "0.3"
+libadwaita = { version = "0.9", features = ["v1_5"] }
 libc = "0.2"
 md5 = "0.7"
 nfsserve = "0.11"
@@ -51,7 +53,6 @@ tokio-util = { version = "0.7", features = ["rt"] }
 toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-tray-icon = "0.28"
 url = "2"
 uuid = { version = "1", features = ["v4"] }
 

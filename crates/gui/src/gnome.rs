@@ -1,0 +1,1513 @@
+use std::cell::{Cell, RefCell};
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use adw::prelude::*;
+use chrono::Utc;
+use drivevfs_core::model::{
+    ConflictResolution, LocalState, NodeKind, TransferDirection, TransferState,
+};
+use drivevfs_ipc::{IpcClient, NodeSummary};
+use gtk::gdk;
+use gtk::glib;
+use gtk4 as gtk;
+use libadwaita as adw;
+
+use crate::format::{format_bytes, format_relative_time, path_breadcrumbs};
+use crate::state::{FileFilter, GuiState, Message, Tab, ThemePreference};
+
+const APP_ID: &str = "dev.drivevfs.Gui";
+
+const CUSTOM_CSS: &str = r#"
+.drive-pill {
+    border-radius: 999px;
+    padding: 2px 10px;
+    font-size: 0.78em;
+    font-weight: 600;
+}
+.pill-pinned {
+    background-color: alpha(@success_color, 0.16);
+    color: @success_color;
+}
+.pill-cached {
+    background-color: alpha(@accent_bg_color, 0.16);
+    color: @accent_bg_color;
+}
+.pill-cloud {
+    background-color: alpha(@view_fg_color, 0.10);
+    color: alpha(@view_fg_color, 0.78);
+}
+.pill-dirty {
+    background-color: alpha(@warning_color, 0.18);
+    color: @warning_color;
+}
+.pill-conflict {
+    background-color: alpha(@error_color, 0.16);
+    color: @error_color;
+}
+.pill-muted {
+    background-color: alpha(@view_fg_color, 0.08);
+    color: alpha(@view_fg_color, 0.65);
+}
+.nav-badge {
+    border-radius: 999px;
+    padding: 1px 7px;
+    font-size: 0.75em;
+    font-weight: 700;
+    min-width: 18px;
+}
+.quota-caption {
+    font-size: 0.8em;
+    opacity: 0.72;
+}
+"#;
+
+struct Widgets {
+    toast_overlay: adw::ToastOverlay,
+    content_title: adw::WindowTitle,
+    account_dropdown: gtk::DropDown,
+    account_model: gtk::StringList,
+    status_pill: gtk::Label,
+    sidebar_list: gtk::ListBox,
+    activity_badge: gtk::Label,
+    conflicts_badge: gtk::Label,
+    quota_bar: gtk::ProgressBar,
+    quota_label: gtk::Label,
+    open_folder_btn: gtk::Button,
+    pause_btn: gtk::Button,
+    search_toggle: gtk::ToggleButton,
+    search_bar: gtk::SearchBar,
+    filter_buttons: Vec<(FileFilter, gtk::ToggleButton)>,
+    stack: gtk::Stack,
+    // Files page
+    up_btn: gtk::Button,
+    breadcrumbs_box: gtk::Box,
+    files_inner_stack: gtk::Stack,
+    files_status: adw::StatusPage,
+    files_list: gtk::ListBox,
+    // Activity page
+    activity_inner_stack: gtk::Stack,
+    activity_status: adw::StatusPage,
+    activity_box: gtk::Box,
+    // Conflicts page
+    conflicts_inner_stack: gtk::Stack,
+    conflicts_box: gtk::Box,
+    // Settings page
+    theme_row: adw::ComboRow,
+    account_email_row: adw::ActionRow,
+    account_mount_row: adw::ActionRow,
+    account_status_row: adw::ActionRow,
+    account_quota_row: adw::ActionRow,
+    cache_total_row: adw::ActionRow,
+    cache_pinned_row: adw::ActionRow,
+    cache_dirty_row: adw::ActionRow,
+    cache_evictable_row: adw::ActionRow,
+    high_spin: adw::SpinRow,
+    low_spin: adw::SpinRow,
+}
+
+struct Controller {
+    state: RefCell<GuiState>,
+    widgets: Widgets,
+    rt: Arc<tokio::runtime::Runtime>,
+    tx: async_channel::Sender<Message>,
+    suppress: Cell<bool>,
+    account_ids: RefCell<Vec<String>>,
+}
+
+pub fn run(socket_path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
+    let rt = Arc::new(tokio::runtime::Runtime::new()?);
+    let app = adw::Application::builder().application_id(APP_ID).build();
+
+    let sock_for_activate = socket_path;
+    let rt_for_activate = rt;
+    app.connect_activate(move |app| {
+        if let Some(win) = app.active_window() {
+            win.present();
+            return;
+        }
+        load_css();
+        build_ui(app, sock_for_activate.clone(), rt_for_activate.clone());
+    });
+
+    // Pass empty argv so clap flags (--socket, --config, --no-tray) are not rejected by GApplication.
+    let exit = app.run_with_args::<&str>(&[]);
+    if exit != glib::ExitCode::SUCCESS {
+        tracing::warn!(?exit, "GTK application exited with non-zero status");
+    }
+    Ok(())
+}
+
+fn load_css() {
+    if let Some(display) = gdk::Display::default() {
+        let provider = gtk::CssProvider::new();
+        provider.load_from_string(CUSTOM_CSS);
+        gtk::style_context_add_provider_for_display(
+            &display,
+            &provider,
+            gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+        );
+    }
+}
+
+fn build_ui(
+    app: &adw::Application,
+    socket_path: PathBuf,
+    rt: Arc<tokio::runtime::Runtime>,
+) {
+    let (tx, rx) = async_channel::unbounded::<Message>();
+
+    // --- Sidebar ---
+    let sidebar_header = adw::HeaderBar::builder()
+        .title_widget(&adw::WindowTitle::new("drivevfs", "On-Demand Drive"))
+        .build();
+
+    let account_model = gtk::StringList::new(&[]);
+    let account_dropdown = gtk::DropDown::builder()
+        .model(&account_model)
+        .hexpand(true)
+        .visible(false)
+        .build();
+
+    let status_pill = gtk::Label::builder()
+        .label("Connecting…")
+        .halign(gtk::Align::Start)
+        .css_classes(["drive-pill", "pill-muted"])
+        .build();
+
+    let sidebar_list = gtk::ListBox::builder()
+        .selection_mode(gtk::SelectionMode::Single)
+        .css_classes(["navigation-sidebar"])
+        .vexpand(true)
+        .build();
+
+    let activity_badge = make_badge("pill-cached");
+    let conflicts_badge = make_badge("pill-conflict");
+    sidebar_list.append(&make_nav_row("folder-symbolic", "Files", None));
+    sidebar_list.append(&make_nav_row(
+        "network-transmit-receive-symbolic",
+        "Activity",
+        Some(&activity_badge),
+    ));
+    sidebar_list.append(&make_nav_row(
+        "dialog-warning-symbolic",
+        "Conflicts",
+        Some(&conflicts_badge),
+    ));
+    sidebar_list.append(&make_nav_row("emblem-system-symbolic", "Settings", None));
+
+    let quota_bar = gtk::ProgressBar::builder().hexpand(true).build();
+    let quota_label = gtk::Label::builder()
+        .label("Storage unavailable")
+        .halign(gtk::Align::Start)
+        .ellipsize(gtk::pango::EllipsizeMode::End)
+        .css_classes(["quota-caption"])
+        .build();
+    let quota_box = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(6)
+        .margin_top(8)
+        .build();
+    quota_box.append(&quota_bar);
+    quota_box.append(&quota_label);
+
+    let sidebar_body = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(10)
+        .margin_start(12)
+        .margin_end(12)
+        .margin_top(8)
+        .margin_bottom(12)
+        .build();
+    sidebar_body.append(&account_dropdown);
+    sidebar_body.append(&status_pill);
+    sidebar_body.append(&sidebar_list);
+    sidebar_body.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+    sidebar_body.append(&quota_box);
+
+    let sidebar_toolbar = adw::ToolbarView::new();
+    sidebar_toolbar.add_top_bar(&sidebar_header);
+    sidebar_toolbar.set_content(Some(&sidebar_body));
+
+    let sidebar_page = adw::NavigationPage::builder()
+        .title("drivevfs")
+        .child(&sidebar_toolbar)
+        .build();
+
+    // --- Content HeaderBar ---
+    let content_title = adw::WindowTitle::new("Files", "/");
+    let open_folder_btn = gtk::Button::builder()
+        .icon_name("folder-open-symbolic")
+        .tooltip_text("Open Drive Folder")
+        .sensitive(false)
+        .build();
+    let sync_btn = gtk::Button::builder()
+        .icon_name("view-refresh-symbolic")
+        .tooltip_text("Sync Now")
+        .build();
+    let pause_btn = gtk::Button::builder()
+        .icon_name("media-playback-pause-symbolic")
+        .tooltip_text("Pause Sync")
+        .build();
+    let search_toggle = gtk::ToggleButton::builder()
+        .icon_name("system-search-symbolic")
+        .tooltip_text("Search Files")
+        .build();
+
+    let content_header = adw::HeaderBar::builder()
+        .title_widget(&content_title)
+        .build();
+    content_header.pack_end(&search_toggle);
+    content_header.pack_end(&sync_btn);
+    content_header.pack_end(&pause_btn);
+    content_header.pack_end(&open_folder_btn);
+
+    // --- Files Page ---
+    let search_entry = gtk::SearchEntry::builder()
+        .placeholder_text("Filter files in current folder…")
+        .hexpand(true)
+        .build();
+    let filter_box = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .css_classes(["linked"])
+        .build();
+    let mut filter_buttons = Vec::new();
+    let mut first_group_btn: Option<gtk::ToggleButton> = None;
+    for filter in FileFilter::ALL {
+        let btn = gtk::ToggleButton::builder()
+            .label(filter.label())
+            .active(*filter == FileFilter::All)
+            .build();
+        if let Some(ref first) = first_group_btn {
+            btn.set_group(Some(first));
+        } else {
+            first_group_btn = Some(btn.clone());
+        }
+        filter_box.append(&btn);
+        filter_buttons.push((*filter, btn));
+    }
+
+    let search_inner = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(10)
+        .margin_start(12)
+        .margin_end(12)
+        .build();
+    search_inner.append(&search_entry);
+    search_inner.append(&filter_box);
+
+    let search_bar = gtk::SearchBar::builder().child(&search_inner).build();
+    search_bar.connect_entry(&search_entry);
+    search_toggle
+        .bind_property("active", &search_bar, "search-mode-enabled")
+        .bidirectional()
+        .sync_create()
+        .build();
+
+    let up_btn = gtk::Button::builder()
+        .icon_name("go-previous-symbolic")
+        .tooltip_text("Go Up")
+        .css_classes(["flat"])
+        .sensitive(false)
+        .build();
+    let breadcrumbs_box = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(2)
+        .build();
+    let crumb_row = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(6)
+        .margin_start(16)
+        .margin_end(16)
+        .margin_top(10)
+        .margin_bottom(6)
+        .build();
+    crumb_row.append(&up_btn);
+    crumb_row.append(&breadcrumbs_box);
+
+    let files_list = gtk::ListBox::builder()
+        .selection_mode(gtk::SelectionMode::None)
+        .css_classes(["boxed-list"])
+        .build();
+    let files_clamp = adw::Clamp::builder()
+        .maximum_size(960)
+        .margin_start(16)
+        .margin_end(16)
+        .margin_top(6)
+        .margin_bottom(24)
+        .child(&files_list)
+        .build();
+    let files_scroll = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .vexpand(true)
+        .child(&files_clamp)
+        .build();
+    let files_status = adw::StatusPage::builder()
+        .icon_name("folder-symbolic")
+        .title("Connecting to drivevfsd…")
+        .description("Start drivevfsd to browse and pin files on demand.")
+        .build();
+    let files_inner_stack = gtk::Stack::new();
+    files_inner_stack.add_named(&files_status, Some("empty"));
+    files_inner_stack.add_named(&files_scroll, Some("list"));
+    files_inner_stack.set_visible_child_name("empty");
+
+    let files_page = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .build();
+    files_page.append(&search_bar);
+    files_page.append(&crumb_row);
+    files_page.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
+    files_page.append(&files_inner_stack);
+
+    // --- Activity Page ---
+    let activity_box = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(18)
+        .build();
+    let activity_clamp = adw::Clamp::builder()
+        .maximum_size(860)
+        .margin_start(16)
+        .margin_end(16)
+        .margin_top(18)
+        .margin_bottom(24)
+        .child(&activity_box)
+        .build();
+    let activity_scroll = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .vexpand(true)
+        .child(&activity_clamp)
+        .build();
+    let activity_status = adw::StatusPage::builder()
+        .icon_name("emblem-ok-symbolic")
+        .title("All Caught Up")
+        .description("No active uploads or downloads.")
+        .build();
+    let activity_inner_stack = gtk::Stack::new();
+    activity_inner_stack.add_named(&activity_status, Some("empty"));
+    activity_inner_stack.add_named(&activity_scroll, Some("list"));
+    activity_inner_stack.set_visible_child_name("empty");
+
+    // --- Conflicts Page ---
+    let conflicts_box = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(18)
+        .build();
+    let conflicts_clamp = adw::Clamp::builder()
+        .maximum_size(860)
+        .margin_start(16)
+        .margin_end(16)
+        .margin_top(18)
+        .margin_bottom(24)
+        .child(&conflicts_box)
+        .build();
+    let conflicts_scroll = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .vexpand(true)
+        .child(&conflicts_clamp)
+        .build();
+    let conflicts_status = adw::StatusPage::builder()
+        .icon_name("emblem-ok-symbolic")
+        .title("No Conflicts")
+        .description("Local and remote files are in sync.")
+        .build();
+    let conflicts_inner_stack = gtk::Stack::new();
+    conflicts_inner_stack.add_named(&conflicts_status, Some("empty"));
+    conflicts_inner_stack.add_named(&conflicts_scroll, Some("list"));
+    conflicts_inner_stack.set_visible_child_name("empty");
+
+    // --- Settings Page ---
+    let settings_page = adw::PreferencesPage::new();
+
+    let appearance_group = adw::PreferencesGroup::builder()
+        .title("Appearance")
+        .build();
+    let theme_model = gtk::StringList::new(&["System", "Light", "Dark"]);
+    let theme_row = adw::ComboRow::builder()
+        .title("Color Scheme")
+        .subtitle("Follow GNOME style automatically or choose a fixed theme")
+        .model(&theme_model)
+        .selected(0)
+        .build();
+    appearance_group.add(&theme_row);
+    settings_page.add(&appearance_group);
+
+    let account_group = adw::PreferencesGroup::builder()
+        .title("Account &amp; Mount")
+        .build();
+    let account_email_row = plain_action_row("Email", "—");
+    let account_mount_row = plain_action_row("Mount Point", "—");
+    let mount_open_btn = gtk::Button::builder()
+        .label("Open")
+        .valign(gtk::Align::Center)
+        .build();
+    account_mount_row.add_suffix(&mount_open_btn);
+    let account_status_row = plain_action_row("Sync Status", "Offline");
+    let account_quota_row = plain_action_row("Cloud Storage", "—");
+    account_group.add(&account_email_row);
+    account_group.add(&account_mount_row);
+    account_group.add(&account_status_row);
+    account_group.add(&account_quota_row);
+    settings_page.add(&account_group);
+
+    let cache_group = adw::PreferencesGroup::builder()
+        .title("Local Cache")
+        .description("Sparse 512 KiB HTTP Range blocks protected while pinned, dirty, or open.")
+        .build();
+    let cache_total_row = plain_action_row("Total Cached", "—");
+    let cache_pinned_row = plain_action_row("Pinned Offline", "—");
+    let cache_dirty_row = plain_action_row("Dirty (Pending Upload)", "—");
+    let cache_evictable_row = plain_action_row("Evictable", "—");
+    cache_group.add(&cache_total_row);
+    cache_group.add(&cache_pinned_row);
+    cache_group.add(&cache_dirty_row);
+    cache_group.add(&cache_evictable_row);
+
+    let preset_row = adw::ActionRow::builder()
+        .title("Quick Limits")
+        .subtitle("Apply high / low cache watermarks")
+        .build();
+    let preset_box = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .css_classes(["linked"])
+        .valign(gtk::Align::Center)
+        .build();
+    let presets: [(&str, u64, u64); 4] = [
+        ("2 / 1 GiB", 2048, 1024),
+        ("5 / 4 GiB", 5120, 4096),
+        ("10 / 8 GiB", 10240, 8192),
+        ("25 / 20 GiB", 25600, 20480),
+    ];
+    let mut preset_buttons = Vec::new();
+    for (label, high_mb, low_mb) in presets {
+        let btn = gtk::Button::with_label(label);
+        preset_box.append(&btn);
+        preset_buttons.push((btn, high_mb, low_mb));
+    }
+    preset_row.add_suffix(&preset_box);
+    cache_group.add(&preset_row);
+
+    let high_spin = adw::SpinRow::with_range(64.0, 1_048_576.0, 64.0);
+    high_spin.set_title("High Watermark (MiB)");
+    high_spin.set_subtitle("Trigger LRU eviction when cache exceeds this size");
+    high_spin.set_value(5120.0);
+
+    let low_spin = adw::SpinRow::with_range(64.0, 1_048_576.0, 64.0);
+    low_spin.set_title("Low Watermark (MiB)");
+    low_spin.set_subtitle("Prune evictable chunks down to this target");
+    low_spin.set_value(4096.0);
+
+    let apply_limits_row = adw::ActionRow::builder()
+        .title("Save Cache Limits")
+        .build();
+    let apply_limits_btn = gtk::Button::builder()
+        .label("Apply")
+        .valign(gtk::Align::Center)
+        .css_classes(["suggested-action"])
+        .build();
+    apply_limits_row.add_suffix(&apply_limits_btn);
+
+    let prune_row = adw::ActionRow::builder()
+        .title("Prune Evictable Cache")
+        .subtitle("Removes cached chunks while keeping pinned and dirty files safe")
+        .build();
+    let prune_btn = gtk::Button::builder()
+        .label("Prune Now")
+        .valign(gtk::Align::Center)
+        .css_classes(["destructive-action"])
+        .build();
+    prune_row.add_suffix(&prune_btn);
+
+    cache_group.add(&high_spin);
+    cache_group.add(&low_spin);
+    cache_group.add(&apply_limits_row);
+    cache_group.add(&prune_row);
+    settings_page.add(&cache_group);
+
+    let stack = gtk::Stack::builder()
+        .transition_type(gtk::StackTransitionType::Crossfade)
+        .vexpand(true)
+        .build();
+    stack.add_named(&files_page, Some(Tab::Files.stack_name()));
+    stack.add_named(&activity_inner_stack, Some(Tab::Activity.stack_name()));
+    stack.add_named(&conflicts_inner_stack, Some(Tab::Conflicts.stack_name()));
+    stack.add_named(&settings_page, Some(Tab::Settings.stack_name()));
+
+    let content_toolbar = adw::ToolbarView::new();
+    content_toolbar.add_top_bar(&content_header);
+    content_toolbar.set_content(Some(&stack));
+
+    let content_page = adw::NavigationPage::builder()
+        .title("Files")
+        .child(&content_toolbar)
+        .build();
+
+    let split_view = adw::NavigationSplitView::builder()
+        .sidebar(&sidebar_page)
+        .content(&content_page)
+        .min_sidebar_width(240.0)
+        .max_sidebar_width(300.0)
+        .build();
+
+    let toast_overlay = adw::ToastOverlay::new();
+    toast_overlay.set_child(Some(&split_view));
+
+    let window = adw::ApplicationWindow::builder()
+        .application(app)
+        .title("drivevfs")
+        .default_width(1080)
+        .default_height(700)
+        .content(&toast_overlay)
+        .build();
+
+    if let Some(first_row) = sidebar_list.row_at_index(0) {
+        sidebar_list.select_row(Some(&first_row));
+    }
+
+    let ctrl = Rc::new(Controller {
+        state: RefCell::new(GuiState::new(socket_path)),
+        widgets: Widgets {
+            toast_overlay,
+            content_title,
+            account_dropdown,
+            account_model,
+            status_pill,
+            sidebar_list,
+            activity_badge,
+            conflicts_badge,
+            quota_bar,
+            quota_label,
+            open_folder_btn,
+            pause_btn,
+            search_toggle,
+            search_bar,
+            filter_buttons,
+            stack,
+            up_btn,
+            breadcrumbs_box,
+            files_inner_stack,
+            files_status,
+            files_list,
+            activity_inner_stack,
+            activity_status,
+            activity_box,
+            conflicts_inner_stack,
+            conflicts_box,
+            theme_row,
+            account_email_row,
+            account_mount_row,
+            account_status_row,
+            account_quota_row,
+            cache_total_row,
+            cache_pinned_row,
+            cache_dirty_row,
+            cache_evictable_row,
+            high_spin,
+            low_spin,
+        },
+        rt,
+        tx,
+        suppress: Cell::new(false),
+        account_ids: RefCell::new(Vec::new()),
+    });
+
+    // --- Wire signals ---
+    {
+        let c = ctrl.clone();
+        ctrl.widgets.sidebar_list.connect_row_selected(move |_, row| {
+            if c.suppress.get() {
+                return;
+            }
+            if let Some(r) = row {
+                handle_message(&c, Message::SwitchTab(Tab::from_index(r.index())));
+            }
+        });
+    }
+    {
+        let c = ctrl.clone();
+        ctrl.widgets.account_dropdown.connect_selected_notify(move |dd| {
+            if c.suppress.get() {
+                return;
+            }
+            let idx = dd.selected() as usize;
+            let maybe_id = c.account_ids.borrow().get(idx).cloned();
+            if let Some(id) = maybe_id {
+                handle_message(&c, Message::SelectAccount(id));
+            }
+        });
+    }
+    {
+        let c = ctrl.clone();
+        ctrl.widgets.open_folder_btn.connect_clicked(move |_| {
+            handle_message(&c, Message::OpenMountFolder);
+        });
+    }
+    {
+        let c = ctrl.clone();
+        mount_open_btn.connect_clicked(move |_| {
+            handle_message(&c, Message::OpenMountFolder);
+        });
+    }
+    {
+        let c = ctrl.clone();
+        sync_btn.connect_clicked(move |_| {
+            handle_message(&c, Message::SyncNow);
+        });
+    }
+    {
+        let c = ctrl.clone();
+        ctrl.widgets.pause_btn.connect_clicked(move |_| {
+            handle_message(&c, Message::TogglePause);
+        });
+    }
+    {
+        let c = ctrl.clone();
+        search_entry.connect_search_changed(move |entry| {
+            if c.suppress.get() {
+                return;
+            }
+            handle_message(&c, Message::SearchChanged(entry.text().to_string()));
+        });
+    }
+    for (filter, btn) in &ctrl.widgets.filter_buttons {
+        let c = ctrl.clone();
+        let f = *filter;
+        btn.connect_toggled(move |b| {
+            if c.suppress.get() || !b.is_active() {
+                return;
+            }
+            handle_message(&c, Message::SetFileFilter(f));
+        });
+    }
+    {
+        let c = ctrl.clone();
+        ctrl.widgets.up_btn.connect_clicked(move |_| {
+            handle_message(&c, Message::NavigateUp);
+        });
+    }
+    {
+        let c = ctrl.clone();
+        ctrl.widgets.theme_row.connect_selected_notify(move |row| {
+            if c.suppress.get() {
+                return;
+            }
+            let pref = ThemePreference::from_index(row.selected());
+            handle_message(&c, Message::SetTheme(pref));
+        });
+    }
+    for (btn, high_mb, low_mb) in preset_buttons {
+        let c = ctrl.clone();
+        btn.connect_clicked(move |_| {
+            handle_message(&c, Message::ApplyPresetLimits { high_mb, low_mb });
+        });
+    }
+    {
+        let c = ctrl.clone();
+        ctrl.widgets.high_spin.connect_value_notify(move |s| {
+            if c.suppress.get() {
+                return;
+            }
+            let val = s.value().round() as u64;
+            c.state.borrow_mut().high_mb_input = val.to_string();
+        });
+    }
+    {
+        let c = ctrl.clone();
+        ctrl.widgets.low_spin.connect_value_notify(move |s| {
+            if c.suppress.get() {
+                return;
+            }
+            let val = s.value().round() as u64;
+            c.state.borrow_mut().low_mb_input = val.to_string();
+        });
+    }
+    {
+        let c = ctrl.clone();
+        apply_limits_btn.connect_clicked(move |_| {
+            handle_message(&c, Message::ApplyCacheLimits);
+        });
+    }
+    {
+        let c = ctrl.clone();
+        prune_btn.connect_clicked(move |_| {
+            handle_message(&c, Message::PruneCache);
+        });
+    }
+
+    // Consume IPC results sent from the Tokio runtime on the GTK main loop.
+    let c_loop = ctrl.clone();
+    glib::spawn_future_local(async move {
+        while let Ok(msg) = rx.recv().await {
+            handle_message(&c_loop, msg);
+        }
+    });
+
+    // Periodic 2-second status/data refresh.
+    let c_tick = ctrl.clone();
+    glib::timeout_add_seconds_local(2, move || {
+        handle_message(&c_tick, Message::Tick);
+        glib::ControlFlow::Continue
+    });
+
+    apply_color_scheme(ThemePreference::System);
+    render(&ctrl);
+    refresh_all(&ctrl);
+    window.present();
+}
+
+fn make_nav_row(icon_name: &str, label: &str, badge: Option<&gtk::Label>) -> gtk::ListBoxRow {
+    let row_box = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(10)
+        .margin_top(6)
+        .margin_bottom(6)
+        .margin_start(6)
+        .margin_end(6)
+        .build();
+    let img = gtk::Image::from_icon_name(icon_name);
+    let lbl = gtk::Label::builder()
+        .label(label)
+        .halign(gtk::Align::Start)
+        .hexpand(true)
+        .build();
+    row_box.append(&img);
+    row_box.append(&lbl);
+    if let Some(b) = badge {
+        row_box.append(b);
+    }
+    gtk::ListBoxRow::builder().child(&row_box).build()
+}
+
+fn make_badge(pill_class: &str) -> gtk::Label {
+    gtk::Label::builder()
+        .label("0")
+        .visible(false)
+        .valign(gtk::Align::Center)
+        .css_classes(["nav-badge", pill_class])
+        .build()
+}
+
+fn plain_action_row(title: &str, subtitle: &str) -> adw::ActionRow {
+    let row = adw::ActionRow::builder()
+        .title(title)
+        .subtitle(subtitle)
+        .build();
+    row.set_use_markup(false);
+    row
+}
+
+fn apply_color_scheme(pref: ThemePreference) {
+    let scheme = match pref {
+        ThemePreference::System => adw::ColorScheme::Default,
+        ThemePreference::Light => adw::ColorScheme::ForceLight,
+        ThemePreference::Dark => adw::ColorScheme::ForceDark,
+    };
+    adw::StyleManager::default().set_color_scheme(scheme);
+}
+
+fn show_toast(ctrl: &Controller, text: &str) {
+    let toast = adw::Toast::new(text);
+    toast.set_timeout(3);
+    ctrl.widgets.toast_overlay.add_toast(toast);
+}
+
+fn spawn_ipc<F, Fut>(ctrl: &Controller, task_fn: F)
+where
+    F: FnOnce(IpcClient) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = Message> + Send + 'static,
+{
+    let sock = ctrl.state.borrow().socket_path.clone();
+    let tx = ctrl.tx.clone();
+    ctrl.rt.spawn(async move {
+        let msg = task_fn(IpcClient::new(sock)).await;
+        let _ = tx.send(msg).await;
+    });
+}
+
+fn refresh_all(ctrl: &Controller) {
+    let (acc, path) = {
+        let st = ctrl.state.borrow();
+        (st.selected_account.clone(), st.current_path.clone())
+    };
+    spawn_ipc(ctrl, |c| async move {
+        Message::StatusLoaded(c.status(None).await.map_err(|e| e.to_string()))
+    });
+    let a_dir = acc.clone();
+    spawn_ipc(ctrl, move |c| async move {
+        Message::DirLoaded(c.list_dir(a_dir, path).await.map_err(|e| e.to_string()))
+    });
+    let a_tr = acc.clone();
+    spawn_ipc(ctrl, move |c| async move {
+        Message::TransfersLoaded(c.transfers(a_tr).await.map_err(|e| e.to_string()))
+    });
+    let a_cf = acc;
+    spawn_ipc(ctrl, move |c| async move {
+        Message::ConflictsLoaded(c.conflicts(a_cf).await.map_err(|e| e.to_string()))
+    });
+    spawn_ipc(ctrl, |c| async move {
+        Message::CacheStatsLoaded(c.cache_stats(None).await.map_err(|e| e.to_string()))
+    });
+}
+
+fn refresh_dir(ctrl: &Controller) {
+    let (acc, path) = {
+        let st = ctrl.state.borrow();
+        (st.selected_account.clone(), st.current_path.clone())
+    };
+    spawn_ipc(ctrl, move |c| async move {
+        Message::DirLoaded(c.list_dir(acc, path).await.map_err(|e| e.to_string()))
+    });
+}
+
+fn handle_message(ctrl: &Rc<Controller>, msg: Message) {
+    ctrl.state.borrow_mut().apply_pure(&msg);
+
+    match msg {
+        Message::Tick | Message::RefreshAll => refresh_all(ctrl),
+        Message::SelectAccount(_) | Message::NavigateDir(_) | Message::NavigateUp => {
+            refresh_dir(ctrl);
+        }
+        Message::SetTheme(pref) => apply_color_scheme(pref),
+        Message::PinToggle {
+            path,
+            pin,
+            recursive,
+        } => {
+            let acc = ctrl.state.borrow().selected_account.clone();
+            spawn_ipc(ctrl, move |c| async move {
+                let res = if pin {
+                    c.pin(acc, path.clone(), recursive)
+                        .await
+                        .map(|n| format!("Pinned {path} ({n} file(s))"))
+                } else {
+                    c.unpin(acc, path.clone(), recursive)
+                        .await
+                        .map(|n| format!("Unpinned {path} ({n} file(s))"))
+                };
+                Message::ActionDone(res.map_err(|e| e.to_string()))
+            });
+        }
+        Message::ResolveConflict {
+            conflict_id,
+            resolution,
+        } => {
+            let acc = ctrl.state.borrow().selected_account.clone();
+            spawn_ipc(ctrl, move |c| async move {
+                let res = c
+                    .resolve_conflict(acc, conflict_id, resolution)
+                    .await
+                    .map(|_| format!("Resolved conflict #{conflict_id}"))
+                    .map_err(|e| e.to_string());
+                Message::ActionDone(res)
+            });
+        }
+        Message::SyncNow => {
+            let acc = ctrl.state.borrow().selected_account.clone();
+            spawn_ipc(ctrl, move |c| async move {
+                let res = c
+                    .sync_now(acc)
+                    .await
+                    .map(|_| "Sync completed".to_string())
+                    .map_err(|e| e.to_string());
+                Message::ActionDone(res)
+            });
+        }
+        Message::TogglePause => {
+            let (acc, next_paused) = {
+                let st = ctrl.state.borrow();
+                let paused = st
+                    .active_account_status()
+                    .map(|a| a.paused)
+                    .unwrap_or(false);
+                (st.selected_account.clone(), !paused)
+            };
+            spawn_ipc(ctrl, move |c| async move {
+                let res = c
+                    .set_paused(acc, next_paused)
+                    .await
+                    .map(|_| {
+                        if next_paused {
+                            "Sync paused".to_string()
+                        } else {
+                            "Sync resumed".to_string()
+                        }
+                    })
+                    .map_err(|e| e.to_string());
+                Message::ActionDone(res)
+            });
+        }
+        Message::ApplyCacheLimits => {
+            let parsed = ctrl.state.borrow().parse_cache_limits();
+            match parsed {
+                Ok((high, low)) => {
+                    spawn_ipc(ctrl, move |c| async move {
+                        let res = c
+                            .set_cache_limits(high, low)
+                            .await
+                            .map(|_| "Updated cache watermarks".to_string())
+                            .map_err(|e| e.to_string());
+                        Message::ActionDone(res)
+                    });
+                }
+                Err(err) => {
+                    ctrl.state.borrow_mut().status_banner = err.clone();
+                    ctrl.state.borrow_mut().banner_is_error = true;
+                    show_toast(ctrl, &err);
+                }
+            }
+        }
+        Message::ApplyPresetLimits { high_mb, low_mb } => {
+            let high = high_mb * 1024 * 1024;
+            let low = low_mb * 1024 * 1024;
+            spawn_ipc(ctrl, move |c| async move {
+                let res = c
+                    .set_cache_limits(high, low)
+                    .await
+                    .map(|_| format!("Cache limits set to {high_mb} / {low_mb} MiB"))
+                    .map_err(|e| e.to_string());
+                Message::ActionDone(res)
+            });
+        }
+        Message::PruneCache => {
+            let acc = ctrl.state.borrow().selected_account.clone();
+            spawn_ipc(ctrl, move |c| async move {
+                Message::Pruned(c.cache_prune(acc, None).await.map_err(|e| e.to_string()))
+            });
+        }
+        Message::OpenMountFolder => {
+            let maybe_mnt = ctrl
+                .state
+                .borrow()
+                .active_account_status()
+                .map(|a| a.mount_point.clone());
+            match maybe_mnt {
+                Some(mnt) => match drivevfs_core::platform::open_with_system(&mnt) {
+                    Ok(()) => show_toast(ctrl, &format!("Opened {mnt}")),
+                    Err(e) => show_toast(ctrl, &format!("Could not open folder: {e}")),
+                },
+                None => show_toast(ctrl, "No active account mount point available"),
+            }
+        }
+        Message::ActionDone(Ok(text)) => {
+            show_toast(ctrl, &text);
+            refresh_all(ctrl);
+        }
+        Message::ActionDone(Err(err)) => {
+            show_toast(ctrl, &format!("Error: {err}"));
+        }
+        Message::Pruned(Ok(r)) => {
+            show_toast(
+                ctrl,
+                &format!(
+                    "Pruned {} ({} chunks)",
+                    format_bytes(r.freed_bytes),
+                    r.removed_chunks
+                ),
+            );
+            refresh_all(ctrl);
+        }
+        Message::Pruned(Err(err)) => {
+            show_toast(ctrl, &format!("Prune failed: {err}"));
+        }
+        _ => {}
+    }
+
+    render(ctrl);
+}
+
+fn render(ctrl: &Rc<Controller>) {
+    ctrl.suppress.set(true);
+    let st = ctrl.state.borrow();
+    let w = &ctrl.widgets;
+
+    // Header & stack
+    w.content_title.set_title(st.tab.title());
+    let subtitle = match st.tab {
+        Tab::Files => st.current_path.as_str(),
+        Tab::Activity => "Active uploads & downloads",
+        Tab::Conflicts => "Resolve divergent edits",
+        Tab::Settings => "Appearance, account & cache",
+    };
+    w.content_title.set_subtitle(subtitle);
+    w.stack.set_visible_child_name(st.tab.stack_name());
+    let on_files = st.tab == Tab::Files;
+    w.search_toggle.set_visible(on_files);
+    if !on_files && w.search_bar.is_search_mode() {
+        w.search_bar.set_search_mode(false);
+    }
+
+    // Account selector
+    let new_ids: Vec<String> = st.accounts.iter().map(|a| a.account_id.clone()).collect();
+    if *ctrl.account_ids.borrow() != new_ids {
+        let old_len = w.account_model.n_items();
+        let labels: Vec<String> = st
+            .accounts
+            .iter()
+            .map(|a| {
+                if a.email.is_empty() {
+                    a.account_id.clone()
+                } else {
+                    format!("{} ({})", a.account_id, a.email)
+                }
+            })
+            .collect();
+        let label_refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+        w.account_model.splice(0, old_len, &label_refs);
+        *ctrl.account_ids.borrow_mut() = new_ids.clone();
+    }
+    w.account_dropdown.set_visible(!new_ids.is_empty());
+    if let Some(sel) = st.selected_account.as_deref() {
+        if let Some(pos) = new_ids.iter().position(|id| id == sel) {
+            w.account_dropdown.set_selected(pos as u32);
+        }
+    }
+
+    // Live status pill
+    let (pill_text, pill_class) = if !st.connected {
+        ("Disconnected", "pill-muted")
+    } else if !st.conflicts.is_empty() {
+        ("Attention: Conflicts", "pill-conflict")
+    } else if let Some(acc) = st.active_account_status() {
+        if acc.paused {
+            ("Paused", "pill-dirty")
+        } else if !acc.online {
+            ("Offline", "pill-muted")
+        } else if acc.syncing {
+            ("Syncing…", "pill-cached")
+        } else {
+            ("Up to date", "pill-pinned")
+        }
+    } else {
+        ("Connected", "pill-pinned")
+    };
+    set_pill(&w.status_pill, pill_text, pill_class);
+
+    // Sidebar badges
+    update_badge(&w.activity_badge, st.transfers.len());
+    update_badge(&w.conflicts_badge, st.conflicts.len());
+
+    // Header buttons
+    w.open_folder_btn
+        .set_sensitive(st.active_account_status().is_some());
+    let paused = st
+        .active_account_status()
+        .map(|a| a.paused)
+        .unwrap_or(false);
+    w.pause_btn.set_icon_name(if paused {
+        "media-playback-start-symbolic"
+    } else {
+        "media-playback-pause-symbolic"
+    });
+    w.pause_btn.set_tooltip_text(Some(if paused {
+        "Resume Sync"
+    } else {
+        "Pause Sync"
+    }));
+
+    // Quota bar in sidebar
+    if let Some(acc) = st.active_account_status() {
+        if let Some(limit) = acc.quota_limit.filter(|l| *l > 0) {
+            let frac = (acc.quota_usage as f64 / limit as f64).clamp(0.0, 1.0);
+            w.quota_bar.set_fraction(frac);
+            w.quota_label.set_label(&format!(
+                "{} of {} used",
+                format_bytes(acc.quota_usage),
+                format_bytes(limit)
+            ));
+        } else {
+            w.quota_bar.set_fraction(0.0);
+            w.quota_label
+                .set_label(&format!("{} used", format_bytes(acc.quota_usage)));
+        }
+    } else {
+        w.quota_bar.set_fraction(0.0);
+        w.quota_label.set_label("Storage unavailable");
+    }
+
+    // Filter chips state
+    for (f, btn) in &w.filter_buttons {
+        btn.set_active(*f == st.file_filter);
+    }
+
+    // Files view
+    render_files_view(ctrl, &st);
+    // Activity view
+    render_activity_view(&st, w);
+    // Conflicts view
+    render_conflicts_view(ctrl, &st);
+    // Settings view
+    render_settings_view(&st, w);
+
+    ctrl.suppress.set(false);
+}
+
+fn render_files_view(ctrl: &Rc<Controller>, st: &GuiState) {
+    let w = &ctrl.widgets;
+    w.up_btn.set_sensitive(st.current_path != "/");
+
+    clear_box(&w.breadcrumbs_box);
+    let crumbs = path_breadcrumbs(&st.current_path);
+    let last_idx = crumbs.len().saturating_sub(1);
+    for (idx, (label, path)) in crumbs.into_iter().enumerate() {
+        if idx > 0 {
+            let sep = gtk::Label::new(Some("/"));
+            sep.set_opacity(0.45);
+            w.breadcrumbs_box.append(&sep);
+        }
+        let btn = gtk::Button::builder()
+            .label(&label)
+            .css_classes(if idx == last_idx {
+                vec!["flat", "heading"]
+            } else {
+                vec!["flat"]
+            })
+            .build();
+        let c = ctrl.clone();
+        btn.connect_clicked(move |_| {
+            handle_message(&c, Message::NavigateDir(path.clone()));
+        });
+        w.breadcrumbs_box.append(&btn);
+    }
+
+    w.files_list.remove_all();
+    let filtered = st.filtered_entries();
+    if !st.connected {
+        w.files_status.set_icon_name(Some("network-offline-symbolic"));
+        w.files_status.set_title("Disconnected");
+        w.files_status.set_description(Some(&st.status_banner));
+        w.files_inner_stack.set_visible_child_name("empty");
+        return;
+    }
+    if filtered.is_empty() {
+        w.files_status.set_icon_name(Some("folder-symbolic"));
+        if st.entries.is_empty() {
+            w.files_status.set_title("Folder is Empty");
+            w.files_status
+                .set_description(Some("No synced items in this directory yet."));
+        } else {
+            w.files_status.set_title("No Matching Files");
+            w.files_status
+                .set_description(Some("Try adjusting your search query or filter."));
+        }
+        w.files_inner_stack.set_visible_child_name("empty");
+        return;
+    }
+
+    for node in filtered {
+        w.files_list.append(&build_file_row(ctrl, node));
+    }
+    w.files_inner_stack.set_visible_child_name("list");
+}
+
+fn build_file_row(ctrl: &Rc<Controller>, node: &NodeSummary) -> adw::ActionRow {
+    let icon_name = match node.kind {
+        NodeKind::Folder | NodeKind::VirtualFolder => "folder-symbolic",
+        NodeKind::GoogleDocStub => "x-office-document-symbolic",
+        NodeKind::Shortcut => "emblem-symbolic-link-symbolic",
+        NodeKind::File => "text-x-generic-symbolic",
+    };
+
+    let mut sub_parts = Vec::new();
+    match node.kind {
+        NodeKind::Folder => sub_parts.push("Folder".to_string()),
+        NodeKind::VirtualFolder => sub_parts.push("Virtual Folder".to_string()),
+        NodeKind::GoogleDocStub => sub_parts.push("Google Doc".to_string()),
+        NodeKind::Shortcut => sub_parts.push("Shortcut".to_string()),
+        NodeKind::File => sub_parts.push(format_bytes(node.size)),
+    }
+    if node.read_only {
+        sub_parts.push("Read-only".to_string());
+    }
+
+    let row = adw::ActionRow::builder()
+        .title(&node.name)
+        .subtitle(sub_parts.join(" · "))
+        .build();
+    row.set_use_markup(false);
+    row.add_prefix(&gtk::Image::from_icon_name(icon_name));
+
+    let (state_text, state_class) = match node.local_state {
+        LocalState::Pinned => ("Pinned", "pill-pinned"),
+        LocalState::Cached => ("Cached", "pill-cached"),
+        LocalState::CloudOnly => ("Cloud Only", "pill-cloud"),
+        LocalState::Dirty => ("Dirty", "pill-dirty"),
+        LocalState::Syncing => ("Syncing", "pill-cached"),
+        LocalState::Conflict => ("Conflict", "pill-conflict"),
+    };
+    let pill = gtk::Label::builder()
+        .label(state_text)
+        .valign(gtk::Align::Center)
+        .css_classes(["drive-pill", state_class])
+        .build();
+    row.add_suffix(&pill);
+
+    if matches!(node.kind, NodeKind::File | NodeKind::Folder) {
+        let pin_btn = gtk::Button::builder()
+            .label(if node.pinned { "Unpin" } else { "Pin" })
+            .valign(gtk::Align::Center)
+            .tooltip_text(if node.pinned {
+                "Allow cache eviction"
+            } else {
+                "Keep available offline"
+            })
+            .build();
+        let c = ctrl.clone();
+        let path = node.path.clone();
+        let next_pin = !node.pinned;
+        let recursive = node.kind == NodeKind::Folder;
+        pin_btn.connect_clicked(move |_| {
+            handle_message(
+                &c,
+                Message::PinToggle {
+                    path: path.clone(),
+                    pin: next_pin,
+                    recursive,
+                },
+            );
+        });
+        row.add_suffix(&pin_btn);
+    }
+
+    if node.kind.is_dir() {
+        row.set_activatable(true);
+        row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
+        let c = ctrl.clone();
+        let target_path = node.path.clone();
+        row.connect_activated(move |_| {
+            handle_message(&c, Message::NavigateDir(target_path.clone()));
+        });
+    }
+
+    row
+}
+
+fn render_activity_view(st: &GuiState, w: &Widgets) {
+    clear_box(&w.activity_box);
+    if st.transfers.is_empty() {
+        w.activity_status.set_title(if st.connected {
+            "All Caught Up"
+        } else {
+            "Disconnected"
+        });
+        w.activity_status.set_description(Some(if st.connected {
+            "No active uploads or downloads."
+        } else {
+            "Reconnect to drivevfsd to monitor live transfers."
+        }));
+        w.activity_inner_stack.set_visible_child_name("empty");
+        return;
+    }
+
+    let total_done: u64 = st.transfers.iter().map(|t| t.bytes_done).sum();
+    let total_size: u64 = st.transfers.iter().map(|t| t.bytes_total).sum();
+    let summary_group = adw::PreferencesGroup::builder()
+        .title("Summary")
+        .build();
+    summary_group.add(&plain_action_row(
+        &format!("{} active transfer(s)", st.transfers.len()),
+        &format!("{} of {}", format_bytes(total_done), format_bytes(total_size)),
+    ));
+    w.activity_box.append(&summary_group);
+
+    let group = adw::PreferencesGroup::builder()
+        .title("Transfers")
+        .build();
+    for tr in &st.transfers {
+        let icon = match tr.direction {
+            TransferDirection::Upload => "go-up-symbolic",
+            TransferDirection::Download => "go-down-symbolic",
+        };
+        let state_str = match tr.state {
+            TransferState::Queued => "Queued",
+            TransferState::Active => "Transferring",
+            TransferState::Retrying => "Retrying",
+            TransferState::Failed => "Failed",
+        };
+        let mut sub = format!(
+            "{state_str} · {} / {}",
+            format_bytes(tr.bytes_done),
+            format_bytes(tr.bytes_total)
+        );
+        if let Some(ref err) = tr.error {
+            sub.push_str(&format!(" · {err}"));
+        }
+        let row = plain_action_row(&tr.path, &sub);
+        row.add_prefix(&gtk::Image::from_icon_name(icon));
+
+        let bar = gtk::ProgressBar::builder()
+            .width_request(140)
+            .valign(gtk::Align::Center)
+            .fraction(if tr.bytes_total > 0 {
+                (tr.bytes_done as f64 / tr.bytes_total as f64).clamp(0.0, 1.0)
+            } else {
+                0.0
+            })
+            .build();
+        row.add_suffix(&bar);
+        group.add(&row);
+    }
+    w.activity_box.append(&group);
+    w.activity_inner_stack.set_visible_child_name("list");
+}
+
+fn render_conflicts_view(ctrl: &Rc<Controller>, st: &GuiState) {
+    clear_box(&ctrl.widgets.conflicts_box);
+    if st.conflicts.is_empty() {
+        ctrl.widgets.conflicts_inner_stack.set_visible_child_name("empty");
+        return;
+    }
+
+    let now = Utc::now().timestamp();
+    for conflict in &st.conflicts {
+        let group = adw::PreferencesGroup::builder()
+            .title(glib::markup_escape_text(&conflict.local_path))
+            .description(glib::markup_escape_text(&format!(
+                "Detected {}",
+                format_relative_time(conflict.detected_at, now)
+            )))
+            .build();
+
+        let local_sub = format!(
+            "Revision: {} · MD5: {}",
+            conflict.base_revision_id.as_deref().unwrap_or("none"),
+            conflict.local_md5.as_deref().unwrap_or("none")
+        );
+        let remote_sub = format!(
+            "Revision: {} · MD5: {}",
+            conflict.remote_revision_id.as_deref().unwrap_or("none"),
+            conflict.remote_md5.as_deref().unwrap_or("none")
+        );
+        group.add(&plain_action_row("Local Version", &local_sub));
+        group.add(&plain_action_row("Remote Version", &remote_sub));
+
+        let action_row = adw::ActionRow::builder()
+            .title("Resolve Conflict")
+            .build();
+        let btn_box = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(6)
+            .valign(gtk::Align::Center)
+            .build();
+
+        for (label, resolution, class) in [
+            ("Keep Local", ConflictResolution::KeepLocal, Some("suggested-action")),
+            ("Keep Remote", ConflictResolution::KeepRemote, Some("destructive-action")),
+            ("Keep Both", ConflictResolution::KeepBoth, None),
+        ] {
+            let btn = gtk::Button::with_label(label);
+            if let Some(cls) = class {
+                btn.add_css_class(cls);
+            }
+            let c = ctrl.clone();
+            let cid = conflict.id;
+            btn.connect_clicked(move |_| {
+                handle_message(
+                    &c,
+                    Message::ResolveConflict {
+                        conflict_id: cid,
+                        resolution,
+                    },
+                );
+            });
+            btn_box.append(&btn);
+        }
+        action_row.add_suffix(&btn_box);
+        group.add(&action_row);
+
+        ctrl.widgets.conflicts_box.append(&group);
+    }
+
+    ctrl.widgets.conflicts_inner_stack.set_visible_child_name("list");
+}
+
+fn render_settings_view(st: &GuiState, w: &Widgets) {
+    w.theme_row.set_selected(st.theme_mode.to_index());
+
+    if let Some(acc) = st.active_account_status() {
+        w.account_email_row.set_subtitle(if acc.email.is_empty() {
+            acc.account_id.as_str()
+        } else {
+            acc.email.as_str()
+        });
+        w.account_mount_row.set_subtitle(&acc.mount_point);
+        let status_desc = if acc.paused {
+            "Paused"
+        } else if !acc.online {
+            "Offline"
+        } else if acc.syncing {
+            "Syncing"
+        } else {
+            "Online · Up to date"
+        };
+        w.account_status_row.set_subtitle(status_desc);
+        let quota_desc = match acc.quota_limit {
+            Some(limit) => format!(
+                "{} / {}",
+                format_bytes(acc.quota_usage),
+                format_bytes(limit)
+            ),
+            None => format!("{} used", format_bytes(acc.quota_usage)),
+        };
+        w.account_quota_row.set_subtitle(&quota_desc);
+    } else {
+        w.account_email_row.set_subtitle("—");
+        w.account_mount_row.set_subtitle("—");
+        w.account_status_row.set_subtitle("Disconnected");
+        w.account_quota_row.set_subtitle("—");
+    }
+
+    if let Some(cs) = st.active_cache_stats() {
+        w.cache_total_row.set_subtitle(&format!(
+            "{} ({} chunk(s))",
+            format_bytes(cs.total_bytes),
+            cs.chunk_count
+        ));
+        w.cache_pinned_row
+            .set_subtitle(&format_bytes(cs.pinned_bytes));
+        w.cache_dirty_row
+            .set_subtitle(&format_bytes(cs.dirty_bytes));
+        w.cache_evictable_row
+            .set_subtitle(&format_bytes(cs.evictable_bytes));
+    } else {
+        w.cache_total_row.set_subtitle("—");
+        w.cache_pinned_row.set_subtitle("—");
+        w.cache_dirty_row.set_subtitle("—");
+        w.cache_evictable_row.set_subtitle("—");
+    }
+
+    if let Ok(high) = st.high_mb_input.trim().parse::<f64>() {
+        w.high_spin.set_value(high);
+    }
+    if let Ok(low) = st.low_mb_input.trim().parse::<f64>() {
+        w.low_spin.set_value(low);
+    }
+}
+
+fn set_pill(label: &gtk::Label, text: &str, class: &str) {
+    label.set_label(text);
+    for cls in [
+        "pill-pinned",
+        "pill-cached",
+        "pill-cloud",
+        "pill-dirty",
+        "pill-conflict",
+        "pill-muted",
+    ] {
+        label.remove_css_class(cls);
+    }
+    label.add_css_class(class);
+}
+
+fn update_badge(label: &gtk::Label, count: usize) {
+    label.set_visible(count > 0);
+    if count > 0 {
+        label.set_label(&count.to_string());
+    }
+}
+
+fn clear_box(container: &gtk::Box) {
+    while let Some(child) = container.first_child() {
+        container.remove(&child);
+    }
+}

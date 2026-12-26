@@ -1,6 +1,5 @@
-pub mod app;
 pub mod format;
-pub mod icons;
+#[cfg(target_os = "linux")]
+pub mod gnome;
 pub mod state;
-pub mod theme;
 pub mod tray;

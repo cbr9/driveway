@@ -3,7 +3,41 @@ use std::path::PathBuf;
 use drivevfs_core::model::{ConflictRecord, ConflictResolution, LocalState, TransferStatus};
 use drivevfs_ipc::{AccountStatus, CacheStatsReport, NodeSummary, PruneResult};
 
-use crate::theme::ThemeMode;
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ThemePreference {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemePreference {
+    pub const ALL: &'static [Self] = &[Self::System, Self::Light, Self::Dark];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::System => "System",
+            Self::Light => "Light",
+            Self::Dark => "Dark",
+        }
+    }
+
+    pub fn from_index(index: u32) -> Self {
+        match index {
+            1 => Self::Light,
+            2 => Self::Dark,
+            _ => Self::System,
+        }
+    }
+
+    pub fn to_index(self) -> u32 {
+        match self {
+            Self::System => 0,
+            Self::Light => 1,
+            Self::Dark => 2,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -11,6 +45,37 @@ pub enum Tab {
     Activity,
     Conflicts,
     Settings,
+}
+
+impl Tab {
+    pub const ALL: &'static [Self] = &[Self::Files, Self::Activity, Self::Conflicts, Self::Settings];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Files => "Files",
+            Self::Activity => "Activity",
+            Self::Conflicts => "Conflicts",
+            Self::Settings => "Settings",
+        }
+    }
+
+    pub fn stack_name(self) -> &'static str {
+        match self {
+            Self::Files => "files",
+            Self::Activity => "activity",
+            Self::Conflicts => "conflicts",
+            Self::Settings => "settings",
+        }
+    }
+
+    pub fn from_index(index: i32) -> Self {
+        match index {
+            1 => Self::Activity,
+            2 => Self::Conflicts,
+            3 => Self::Settings,
+            _ => Self::Files,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,7 +138,7 @@ pub enum Message {
         low_mb: u64,
     },
     PruneCache,
-    SetTheme(ThemeMode),
+    SetTheme(ThemePreference),
     ToggleTheme,
     SearchChanged(String),
     ClearSearch,
@@ -88,7 +153,7 @@ pub enum Message {
 pub struct GuiState {
     pub socket_path: PathBuf,
     pub tab: Tab,
-    pub theme_mode: ThemeMode,
+    pub theme_mode: ThemePreference,
     pub accounts: Vec<AccountStatus>,
     pub selected_account: Option<String>,
     pub current_path: String,
@@ -110,7 +175,7 @@ impl GuiState {
         Self {
             socket_path,
             tab: Tab::Files,
-            theme_mode: ThemeMode::Dark,
+            theme_mode: ThemePreference::System,
             accounts: Vec::new(),
             selected_account: None,
             current_path: "/".into(),
@@ -186,8 +251,9 @@ impl GuiState {
             Message::SetTheme(mode) => self.theme_mode = *mode,
             Message::ToggleTheme => {
                 self.theme_mode = match self.theme_mode {
-                    ThemeMode::Dark => ThemeMode::Light,
-                    ThemeMode::Light => ThemeMode::Dark,
+                    ThemePreference::System => ThemePreference::Light,
+                    ThemePreference::Light => ThemePreference::Dark,
+                    ThemePreference::Dark => ThemePreference::System,
                 };
             }
             Message::SelectAccount(id) => {
@@ -402,13 +468,18 @@ mod tests {
     }
 
     #[test]
-    fn toggles_theme_and_applies_presets() {
+    fn toggles_theme_preference_and_applies_presets() {
         let mut st = GuiState::new(PathBuf::from("/tmp/d.sock"));
-        assert_eq!(st.theme_mode, ThemeMode::Dark);
+        assert_eq!(st.theme_mode, ThemePreference::System);
         st.apply_pure(&Message::ToggleTheme);
-        assert_eq!(st.theme_mode, ThemeMode::Light);
-        st.apply_pure(&Message::SetTheme(ThemeMode::Dark));
-        assert_eq!(st.theme_mode, ThemeMode::Dark);
+        assert_eq!(st.theme_mode, ThemePreference::Light);
+        st.apply_pure(&Message::ToggleTheme);
+        assert_eq!(st.theme_mode, ThemePreference::Dark);
+        st.apply_pure(&Message::ToggleTheme);
+        assert_eq!(st.theme_mode, ThemePreference::System);
+        st.apply_pure(&Message::SetTheme(ThemePreference::Dark));
+        assert_eq!(st.theme_mode, ThemePreference::Dark);
+        assert_eq!(ThemePreference::from_index(ThemePreference::Dark.to_index()), ThemePreference::Dark);
 
         st.apply_pure(&Message::ApplyPresetLimits {
             high_mb: 10240,
