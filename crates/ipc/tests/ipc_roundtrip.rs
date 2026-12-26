@@ -83,3 +83,145 @@ async fn unix_socket_roundtrip_and_event_stream() {
     srv_task.await.unwrap();
     assert!(!sock.exists());
 }
+
+#[test]
+fn wire_format_contract_matches_external_clients() {
+    use drivevfs_core::model::{
+        ConflictRecord, ConflictResolution, ConflictStatus, LocalState, NodeKind,
+    };
+    use drivevfs_ipc::{NodeSummary, PruneResult};
+    use serde_json::Value;
+
+    let reqs: Vec<(IpcRequest, &str, Vec<&str>)> = vec![
+        (
+            IpcRequest::ListDir {
+                account_id: Some("personal".into()),
+                path: "/Docs".into(),
+            },
+            "list_dir",
+            vec!["account_id", "path"],
+        ),
+        (
+            IpcRequest::Pin {
+                account_id: None,
+                path: "/Docs".into(),
+                recursive: true,
+            },
+            "pin",
+            vec!["account_id", "path", "recursive"],
+        ),
+        (
+            IpcRequest::ResolveConflict {
+                account_id: Some("personal".into()),
+                conflict_id: 7,
+                resolution: ConflictResolution::KeepBoth,
+            },
+            "resolve_conflict",
+            vec!["account_id", "conflict_id", "resolution"],
+        ),
+        (
+            IpcRequest::CachePrune {
+                account_id: None,
+                target_bytes: Some(4096),
+            },
+            "cache_prune",
+            vec!["account_id", "target_bytes"],
+        ),
+        (
+            IpcRequest::SetCacheLimits {
+                high_watermark_bytes: 1024 * 1024,
+                low_watermark_bytes: 512 * 1024,
+            },
+            "set_cache_limits",
+            vec!["high_watermark_bytes", "low_watermark_bytes"],
+        ),
+        (
+            IpcRequest::SetPaused {
+                account_id: None,
+                paused: true,
+            },
+            "set_paused",
+            vec!["account_id", "paused"],
+        ),
+        (
+            IpcRequest::SyncNow { account_id: None },
+            "sync_now",
+            vec!["account_id"],
+        ),
+    ];
+
+    for (req, expected_op, expected_keys) in reqs {
+        let v: Value = serde_json::to_value(&req).unwrap();
+        assert_eq!(v["op"].as_str(), Some(expected_op));
+        for k in expected_keys {
+            assert!(v.get(k).is_some(), "missing key {k} in {v}");
+        }
+    }
+
+    let resolve_val: Value = serde_json::to_value(IpcRequest::ResolveConflict {
+        account_id: None,
+        conflict_id: 1,
+        resolution: ConflictResolution::KeepBoth,
+    })
+    .unwrap();
+    assert_eq!(resolve_val["resolution"].as_str(), Some("keep_both"));
+
+    let dir_val: Value = serde_json::to_value(IpcResponse::DirListing {
+        entries: vec![NodeSummary {
+            inode: 101,
+            name: "Plan.desktop".into(),
+            path: "/Plan.desktop".into(),
+            kind: NodeKind::GoogleDocStub,
+            size: 120,
+            local_state: LocalState::CloudOnly,
+            pinned: false,
+            dirty: false,
+            read_only: true,
+        }],
+    })
+    .unwrap();
+    assert_eq!(dir_val["kind"].as_str(), Some("dir_listing"));
+    assert_eq!(
+        dir_val["entries"][0]["kind"].as_str(),
+        Some("google_doc_stub")
+    );
+    assert_eq!(
+        dir_val["entries"][0]["local_state"].as_str(),
+        Some("cloud_only")
+    );
+
+    let pruned_val: Value = serde_json::to_value(IpcResponse::Pruned(PruneResult {
+        freed_bytes: 8192,
+        removed_chunks: 4,
+    }))
+    .unwrap();
+    assert_eq!(pruned_val["kind"].as_str(), Some("pruned"));
+    assert_eq!(pruned_val["freed_bytes"].as_u64(), Some(8192));
+    assert_eq!(pruned_val["removed_chunks"].as_u64(), Some(4));
+
+    let conflicts_val: Value = serde_json::to_value(IpcResponse::Conflicts {
+        conflicts: vec![ConflictRecord {
+            id: 3,
+            inode: 102,
+            remote_id: "rem1".into(),
+            local_path: "/doc.txt".into(),
+            local_md5: Some("aaa".into()),
+            remote_md5: Some("bbb".into()),
+            base_revision_id: Some("rev1".into()),
+            remote_revision_id: Some("rev2".into()),
+            staging_path: "/tmp/s".into(),
+            status: ConflictStatus::Open,
+            detected_at: 1000,
+        }],
+    })
+    .unwrap();
+    assert_eq!(conflicts_val["kind"].as_str(), Some("conflicts"));
+    assert_eq!(conflicts_val["conflicts"][0]["status"].as_str(), Some("open"));
+
+    let err_val: Value = serde_json::to_value(IpcResponse::Error {
+        message: "boom".into(),
+    })
+    .unwrap();
+    assert_eq!(err_val["kind"].as_str(), Some("error"));
+    assert_eq!(err_val["message"].as_str(), Some("boom"));
+}
