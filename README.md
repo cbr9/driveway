@@ -1,6 +1,6 @@
 # drivevfs
 
-A 100% Rust **Files On-Demand** client for Google Drive on **Linux** (async `fuse3`) and **macOS** (zero-FUSE loopback NFSv3 via built-in `/sbin/mount_nfs`), with SQLite (WAL), HTTP `Range` chunk caching, resumable writeback uploads, a Unix domain socket IPC layer, a thin CLI, and an `iced` desktop UI + native system tray—with zero file manager extensions.
+A **Files On-Demand** client for Google Drive with a 100% Rust core daemon (`drivevfsd`) and CLI (`drivevfs`), paired with truly native desktop UIs over Unix-socket JSON IPC: **GTK4 + `libadwaita`** (GNOME-style) on **Linux** (`fuse3`) and **SwiftUI + `MenuBarExtra`** on **macOS** (zero-FUSE loopback NFSv3 via built-in `/sbin/mount_nfs`).
 
 ## Architecture & Workspace Layout
 
@@ -17,7 +17,10 @@ drivevfs/
 │   ├── ipc/              # Unix domain socket newline-delimited JSON IPC protocol, server, and client
 │   ├── daemon/           # Multi-account headless daemon binary (`drivevfsd`)
 │   ├── cli/              # Thin CLI binary (`drivevfs`)
-│   └── gui/              # StatusNotifierItem (`ksni`, Linux) / menu bar (`tray-icon`, macOS) + management GUI (`iced`, tiny-skia)
+│   └── gui/              # Linux StatusNotifierItem (`ksni`) + native GNOME GTK4/libadwaita UI (`drivevfs-gui`)
+├── macos/
+│   ├── DriveVFS/         # Native macOS 14+ SwiftUI + MenuBarExtra app talking to `drivevfsd` over Unix socket
+│   └── scripts/build-app.sh
 ├── packaging/
 │   ├── systemd/drivevfsd.service
 │   ├── macos/dev.drivevfs.daemon.plist
@@ -31,20 +34,23 @@ drivevfs/
 ## Key Features
 
 - **On-demand virtual filesystem (Linux `fuse3`, macOS zero-FUSE NFSv3):** Reads only the touched 512 KiB chunks using HTTP `Range` requests with singleflight coalescing so thumbnailers and partial reads never trigger full-file downloads. On macOS, `drivevfsd` serves a pure-Rust loopback NFSv3 endpoint (`nfsserve`) mounted with Apple's built-in `/sbin/mount_nfs`—no macFUSE or kernel extensions required.
+- **Native desktop UIs per platform:**
+  - **Linux (GNOME):** Built in Rust with `gtk4` + `libadwaita` (`AdwNavigationSplitView`, `AdwHeaderBar`, `boxed-list` rows, `AdwPreferencesPage`, `AdwToastOverlay`, native symbolic icons, and automatic GNOME light/dark/accent theming via `AdwStyleManager`), plus a `ksni` StatusNotifierItem tray icon.
+  - **macOS:** Native SwiftUI 5 / macOS 14+ app in `macos/DriveVFS/` (`NavigationSplitView`, `.formStyle(.grouped)`, `ContentUnavailableView`, SF Symbols, keyboard shortcuts, and `MenuBarExtra`) speaking the exact `drivevfs-ipc` newline-delimited JSON protocol over POSIX Unix domain sockets.
 - **Deterministic duplicate handling:** Google Drive allows duplicate sibling names; `drivevfs` disambiguates deterministically by `(created_at, remote_id)` while preserving file extensions and `.desktop`/`.webloc` suffixes.
 - **Google Docs / Sheets / Slides stubs:** Exposed as read-only `.desktop` link files on Linux and `.webloc` XML plist files on macOS, synthesized in memory (0 network requests on read).
 - **Shortcuts, Shared with Me, Shared Drives & permissions:** Shortcuts resolve to relative symlinks; virtual folders and read-only remote files enforce `EACCES`/`EROFS` (`NFS3ERR_ACCES`/`NFS3ERR_ROFS` on NFS).
 - **Writeback & resumable uploads:** Local edits stage cleanly on disk (with 2-second write coalescing debounce on live NFS mounts and empty-file creation support) and upload via Google Drive resumable sessions with persisted `upload_uri`, `308 Resume Incomplete` offset recovery, parent-before-child ordering, and exponential backoff on `429`/`5xx`/offline conditions.
 - **Conflict safety & 3-way resolution:** Pre-upload revision/MD5 checks and incoming `changes.list` divergence detection never overwrite remote edits. Conflicts resolve via `keep-local`, `keep-remote`, or `keep-both`.
 - **Offline pinning & LRU cache limits:** Recursive folder/file pinning hydrates files offline and protects `Pinned`, `Dirty`, `Conflict`, and open handles from LRU eviction.
-- **Multi-account daemon + IPC:** `drivevfsd` manages multiple configured accounts and serves `drivevfs` CLI and `drivevfs-gui` over a mode `0600` Unix domain socket.
+- **Multi-account daemon + IPC:** `drivevfsd` manages multiple configured accounts and serves `drivevfs` CLI, `drivevfs-gui`, and `DriveVFS.app` over a mode `0600` Unix domain socket.
 - **Open-core provider boundary:** Everything above `crates/provider-gdrive` depends only on `drivevfs_core::provider::CloudProvider`, ready for future providers (OneDrive, Dropbox, S3) and commercial verified OAuth builds.
 
 ## Building & Testing
 
 ### Standard Linux
 
-Prerequisites: Rust toolchain (`cargo`, `rustc`), `gcc`, `pkg-config`, and runtime `fuse3` (`fusermount3`).
+Prerequisites: Rust toolchain (`cargo`, `rustc`), `gcc`, `pkg-config`, `gtk4` dev headers (`gtk4 >= 4.14`), `libadwaita` dev headers (`libadwaita >= 1.5`), and runtime `fuse3` (`fusermount3`).
 
 ```bash
 cargo build --workspace
@@ -60,14 +66,31 @@ cargo build --workspace
 cargo test --workspace
 ```
 
-### macOS (Zero-FUSE)
+The built Linux binaries are:
+- `target/debug/drivevfsd` (headless VFS + sync + IPC daemon)
+- `target/debug/drivevfs` (CLI client)
+- `target/debug/drivevfs-gui` (native GNOME GTK4/`libadwaita` window + `ksni` system tray)
 
-Prerequisites: Rust toolchain (`rustup`) and Xcode Command Line Tools (`xcode-select --install`). No macFUSE, kernel extensions, or system security policy changes are required—`fuse3`, `oo7`, and `ksni` are Linux-only dependencies and are excluded from macOS builds automatically.
+### macOS (Zero-FUSE Daemon + Native SwiftUI App)
+
+Prerequisites: Rust toolchain (`rustup`) and Xcode Command Line Tools (`xcode-select --install`, macOS 14+ / Swift 5.9+). No macFUSE, kernel extensions, or system security policy changes are required—`fuse3`, `oo7`, `ksni`, `gtk4`, and `libadwaita` are Linux-only dependencies and are excluded from macOS builds automatically.
+
+Build and test the Rust daemon & CLI:
 
 ```bash
 cargo build --workspace --release
 cargo test --workspace
 ```
+
+Build, test, and bundle the native SwiftUI app (`DriveVFS.app`):
+
+```bash
+swift test --package-path macos/DriveVFS
+swift run --package-path macos/DriveVFS
+./macos/scripts/build-app.sh
+```
+
+The bundle script outputs `macos/dist/DriveVFS.app`.
 
 #### Backend selection (`config.toml`)
 
@@ -99,13 +122,6 @@ tail -f /tmp/drivevfsd.log /tmp/drivevfsd.err.log
 launchctl bootout gui/$(id -u) ~/Library/LaunchAgents/dev.drivevfs.daemon.plist
 ```
 
-> **Note on menu bar tray (macOS):** AppKit requires `NSStatusItem` menus to run on the main thread event loop, so `drivevfs-gui` initializes the native `tray-icon` menu bar item inside `iced`'s main loop (instead of a background thread).
-
-The built binaries are:
-- `target/debug/drivevfsd` (headless VFS + sync + IPC daemon)
-- `target/debug/drivevfs` (CLI client)
-- `target/debug/drivevfs-gui` (desktop management window + native tray icon)
-
 ## Open-Source Setup (Bring Your Own Google OAuth Client ID)
 
 1. In Google Cloud Console, create a project and enable the **Google Drive API**.
@@ -136,11 +152,11 @@ Check logs with:
 journalctl --user -u drivevfsd.service -f
 ```
 
-For the system tray and GUI:
+For the Linux GNOME GUI and system tray:
 
 ```bash
 drivevfs-gui              # Window + system tray
-drivevfs-gui --tray-only  # System tray only (Linux; opens main loop with tray on macOS)
+drivevfs-gui --tray-only  # System tray only
 drivevfs-gui --no-tray    # Window only
 ```
 

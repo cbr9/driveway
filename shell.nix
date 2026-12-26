@@ -12,6 +12,8 @@ pkgs.mkShell {
 
   buildInputs = with pkgs; [
     fuse3
+    gtk4
+    libadwaita
     wayland
     libxkbcommon
     expat

@@ -11,12 +11,16 @@ BuildRequires:  cargo
 BuildRequires:  rustc
 BuildRequires:  gcc
 BuildRequires:  pkgconf-pkg-config
+BuildRequires:  gtk4-devel
+BuildRequires:  libadwaita-devel
 Requires:       fuse3
+Requires:       gtk4
+Requires:       libadwaita
 
 %description
 drivevfs is a 100% Rust Linux Files-On-Demand client for Google Drive.
 It ships a headless fuse3 daemon (drivevfsd), a thin CLI (drivevfs),
-and a StatusNotifierItem tray + iced management GUI (drivevfs-gui).
+and a StatusNotifierItem tray + native GNOME GTK4/libadwaita GUI (drivevfs-gui).
 
 %prep
 %autosetup
