@@ -4,14 +4,14 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use chrono::Utc;
 use drivevfs_core::model::{
-    ConflictRecord, ConflictStatus, LocalState, NodeKind, TransferDirection, TransferState,
-    TransferStatus,
+    ConflictRecord, ConflictStatus, LocalState, NodeKind, PendingDeletionRecord,
+    PendingDeletionStatus, TransferDirection, TransferState, TransferStatus,
 };
 use drivevfs_gui::gnome::{capture_screenshots, ScreenshotSpec};
 use drivevfs_gui::state::{Tab, ThemePreference};
 use drivevfs_ipc::{
-    AccountStatus, CacheStatsReport, DaemonService, IpcEvent, IpcRequest, IpcResponse, IpcServer,
-    NodeSummary,
+    AccountStatus, BackupFolderStatus, CacheStatsReport, DaemonService, IpcEvent, IpcRequest,
+    IpcResponse, IpcServer, NodeSummary,
 };
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
@@ -43,7 +43,7 @@ impl DaemonService for DemoDaemon {
                         quota_usage: (84.6 * 1024.0 * 1024.0 * 1024.0) as u64,
                         pending_uploads: 1,
                         open_conflicts: 1,
-                        pending_deletions: 0,
+                        pending_deletions: 2,
                         cached_bytes: (2.4 * 1024.0 * 1024.0 * 1024.0) as u64,
                     },
                     AccountStatus {
@@ -185,6 +185,32 @@ impl DaemonService for DemoDaemon {
                     },
                 ],
             },
+            IpcRequest::ListBackups { .. } => IpcResponse::Backups {
+                backups: vec![
+                    BackupFolderStatus {
+                        id: "documents".into(),
+                        account_id: "personal".into(),
+                        local_path: "/home/alex/Documents".into(),
+                        remote_path: "/Backups/thinkpad/Documents".into(),
+                        enabled: true,
+                        mirror_deletions: false,
+                        tracked_files: 142,
+                        last_scan_at: Some(now - 65),
+                        last_error: None,
+                    },
+                    BackupFolderStatus {
+                        id: "camera".into(),
+                        account_id: "personal".into(),
+                        local_path: "/home/alex/Pictures/Camera".into(),
+                        remote_path: "/Backups/thinkpad/Camera".into(),
+                        enabled: true,
+                        mirror_deletions: false,
+                        tracked_files: 384,
+                        last_scan_at: Some(now - 180),
+                        last_error: None,
+                    },
+                ],
+            },
             IpcRequest::Transfers { .. } => IpcResponse::Transfers {
                 transfers: vec![
                     TransferStatus {
@@ -230,6 +256,30 @@ impl DaemonService for DemoDaemon {
                     detected_at: now - 240,
                 }],
             },
+            IpcRequest::PendingDeletions { .. } => IpcResponse::PendingDeletions {
+                deletions: vec![
+                    PendingDeletionRecord {
+                        id: 1,
+                        inode: 110,
+                        remote_id: "r-del-1".into(),
+                        local_path: "/Projects/legacy-notes.md".into(),
+                        kind: NodeKind::File,
+                        size: 49_356,
+                        status: PendingDeletionStatus::Pending,
+                        detected_at: now - 120,
+                    },
+                    PendingDeletionRecord {
+                        id: 2,
+                        inode: 111,
+                        remote_id: "r-del-2".into(),
+                        local_path: "/Archive/Old Mockups".into(),
+                        kind: NodeKind::Folder,
+                        size: 0,
+                        status: PendingDeletionStatus::Pending,
+                        detected_at: now - 300,
+                    },
+                ],
+            },
             IpcRequest::CacheStats { .. } => IpcResponse::CacheStats {
                 stats: vec![CacheStatsReport {
                     account_id: "personal".into(),
@@ -260,7 +310,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let conflict_file = dir.path().join("launch-plan-local.md");
     std::fs::write(
         &conflict_file,
-        "# Q4 Launch Plan\n\n- Ship sequential read-ahead prefetching for large media files\n- Roll out native GNOME GTK4 / libadwaita desktop app\n- Verify live IPC push updates and background pin hydration\n",
+        "# Q4 Launch Plan\n\n- Ship sequential read-ahead prefetching for large media files\n- Roll out native GTK4 / libadwaita desktop app for GNOME, niri & Linux DEs\n- Verify live IPC push updates and background pin hydration\n",
     )?;
 
     let (tx, _) = broadcast::channel(16);
@@ -295,6 +345,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             output_path: out_dir.join("files-light.png"),
         },
         ScreenshotSpec {
+            tab: Tab::Backups,
+            theme: ThemePreference::Dark,
+            output_path: out_dir.join("backups-dark.png"),
+        },
+        ScreenshotSpec {
             tab: Tab::Activity,
             theme: ThemePreference::Dark,
             output_path: out_dir.join("activity-dark.png"),
@@ -303,6 +358,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             tab: Tab::Conflicts,
             theme: ThemePreference::Dark,
             output_path: out_dir.join("conflicts-dark.png"),
+        },
+        ScreenshotSpec {
+            tab: Tab::Deletions,
+            theme: ThemePreference::Dark,
+            output_path: out_dir.join("deletions-dark.png"),
         },
         ScreenshotSpec {
             tab: Tab::Settings,
