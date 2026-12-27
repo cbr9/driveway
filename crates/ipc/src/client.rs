@@ -11,7 +11,8 @@ use drivevfs_core::model::{
 };
 
 use crate::protocol::{
-    AccountStatus, CacheStatsReport, IpcEvent, IpcRequest, IpcResponse, NodeSummary, PruneResult,
+    AccountStatus, BackupFolderStatus, CacheStatsReport, IpcEvent, IpcRequest, IpcResponse,
+    NodeSummary, PruneResult,
 };
 
 #[derive(Debug, Clone)]
@@ -269,6 +270,85 @@ impl IpcClient {
             IpcResponse::Ok => Ok(()),
             IpcResponse::Error { message } => Err(CoreError::Other(message)),
             other => Err(CoreError::Other(format!("unexpected resolve_deletion reply: {other:?}"))),
+        }
+    }
+
+    pub async fn list_backups(
+        &self,
+        account_id: Option<String>,
+    ) -> CoreResult<Vec<BackupFolderStatus>> {
+        match self.request(&IpcRequest::ListBackups { account_id }).await? {
+            IpcResponse::Backups { backups } => Ok(backups),
+            IpcResponse::Error { message } => Err(CoreError::Other(message)),
+            other => Err(CoreError::Other(format!("unexpected list_backups reply: {other:?}"))),
+        }
+    }
+
+    pub async fn add_backup(
+        &self,
+        account_id: Option<String>,
+        local_path: String,
+        remote_path: Option<String>,
+        mirror_deletions: bool,
+    ) -> CoreResult<BackupFolderStatus> {
+        match self
+            .request(&IpcRequest::AddBackup {
+                account_id,
+                local_path,
+                remote_path,
+                mirror_deletions,
+            })
+            .await?
+        {
+            IpcResponse::BackupAdded { backup } => Ok(backup),
+            IpcResponse::Error { message } => Err(CoreError::Other(message)),
+            other => Err(CoreError::Other(format!("unexpected add_backup reply: {other:?}"))),
+        }
+    }
+
+    pub async fn remove_backup(
+        &self,
+        account_id: Option<String>,
+        backup_id: String,
+    ) -> CoreResult<()> {
+        match self
+            .request(&IpcRequest::RemoveBackup {
+                account_id,
+                backup_id,
+            })
+            .await?
+        {
+            IpcResponse::Ok => Ok(()),
+            IpcResponse::Error { message } => Err(CoreError::Other(message)),
+            other => Err(CoreError::Other(format!("unexpected remove_backup reply: {other:?}"))),
+        }
+    }
+
+    pub async fn set_backup_enabled(
+        &self,
+        account_id: Option<String>,
+        backup_id: String,
+        enabled: bool,
+    ) -> CoreResult<()> {
+        match self
+            .request(&IpcRequest::SetBackupEnabled {
+                account_id,
+                backup_id,
+                enabled,
+            })
+            .await?
+        {
+            IpcResponse::Ok => Ok(()),
+            IpcResponse::Error { message } => Err(CoreError::Other(message)),
+            other => Err(CoreError::Other(format!("unexpected set_backup_enabled reply: {other:?}"))),
+        }
+    }
+
+    pub async fn run_backups_now(&self, account_id: Option<String>) -> CoreResult<()> {
+        match self.request(&IpcRequest::RunBackupsNow { account_id }).await? {
+            IpcResponse::Ok => Ok(()),
+            IpcResponse::Error { message } => Err(CoreError::Other(message)),
+            other => Err(CoreError::Other(format!("unexpected run_backups_now reply: {other:?}"))),
         }
     }
 

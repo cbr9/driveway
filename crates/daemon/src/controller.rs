@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -13,7 +14,9 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use drivevfs_cache::BlockCache;
-use drivevfs_core::config::{AccountConfig, Config};
+use drivevfs_core::config::{
+    default_backup_remote_path, make_backup_id, AccountConfig, BackupFolderConfig, Config,
+};
 use drivevfs_core::credentials::{CredentialStore, FileCredentialStore};
 use drivevfs_core::error::{CoreError, CoreResult};
 use drivevfs_core::model::{NodeKind, ROOT_INODE};
@@ -21,17 +24,24 @@ use drivevfs_gdrive::{
     build_http_client_for_url, GDriveClient, KeyringCredentialStore, RetryPolicy, TokenManager,
 };
 use drivevfs_ipc::{
-    AccountStatus, CacheStatsReport, DaemonService, IpcEvent, IpcRequest, IpcResponse,
-    NodeSummary, PruneResult,
+    AccountStatus, BackupFolderStatus, CacheStatsReport, DaemonService, IpcEvent, IpcRequest,
+    IpcResponse, NodeSummary, PruneResult,
 };
-use drivevfs_store::{Store, UploadOpKind};
+use drivevfs_store::{BackupFileRow, Store, UploadOpKind};
 use drivevfs_sync::{SyncEngine, SyncEvent, TransferTracker};
 use drivevfs_vfs::{cleanup_stale_mount, mount_unprivileged, DriveFs};
+
+type BackupMetaMap = HashMap<String, (Option<i64>, Option<String>)>;
 
 pub struct AccountRuntime {
     pub account_id: String,
     mount_point: RwLock<PathBuf>,
     pub read_only: bool,
+    pub confirm_deletions: bool,
+    pub poll_interval_secs: u64,
+    backup_folders: RwLock<Vec<BackupFolderConfig>>,
+    backup_meta: RwLock<BackupMetaMap>,
+    backup_scan_lock: Mutex<()>,
     pub store: Store,
     pub cache: Arc<BlockCache>,
     pub engine: Arc<SyncEngine>,
@@ -48,6 +58,36 @@ impl AccountRuntime {
 
     pub fn set_mount_point(&self, path: PathBuf) {
         *self.mount_point.write().unwrap() = path;
+    }
+
+    pub fn backup_folders(&self) -> Vec<BackupFolderConfig> {
+        self.backup_folders.read().unwrap().clone()
+    }
+
+    pub fn set_backup_folders(&self, list: Vec<BackupFolderConfig>) {
+        *self.backup_folders.write().unwrap() = list;
+    }
+
+    fn backup_status(&self, cfg: &BackupFolderConfig) -> BackupFolderStatus {
+        let tracked_files = self.store.count_backup_files(&cfg.id).unwrap_or(0);
+        let (last_scan_at, last_error) = self
+            .backup_meta
+            .read()
+            .unwrap()
+            .get(&cfg.id)
+            .cloned()
+            .unwrap_or((None, None));
+        BackupFolderStatus {
+            id: cfg.id.clone(),
+            account_id: self.account_id.clone(),
+            local_path: cfg.local_path.to_string_lossy().into_owned(),
+            remote_path: cfg.remote_path.clone(),
+            enabled: cfg.enabled,
+            mirror_deletions: cfg.mirror_deletions,
+            tracked_files,
+            last_scan_at,
+            last_error,
+        }
     }
 }
 
@@ -333,6 +373,7 @@ impl DaemonController {
                         new_cfg.cache_high_watermark_bytes,
                         new_cfg.cache_low_watermark_bytes,
                     );
+                    rt.set_backup_folders(acc.backup_folders.clone());
                 }
                 continue;
             }
@@ -396,6 +437,143 @@ impl DaemonController {
         let _ = self.events.send(IpcEvent::AccountsChanged);
         Ok(())
     }
+
+    pub fn list_backups(&self, account_id: Option<&str>) -> CoreResult<Vec<BackupFolderStatus>> {
+        let mut out = Vec::new();
+        for rt in self.resolve_targets(account_id)? {
+            for b in rt.backup_folders() {
+                out.push(rt.backup_status(&b));
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn add_backup(
+        &self,
+        account_id: Option<&str>,
+        raw_local_path: PathBuf,
+        remote_path: Option<String>,
+        mirror_deletions: bool,
+    ) -> CoreResult<BackupFolderStatus> {
+        let rt = self.resolve_one(account_id)?;
+        let expanded = expand_tilde_path(&raw_local_path);
+        let local_path = std::fs::canonicalize(&expanded).unwrap_or(expanded);
+        if !local_path.exists() || !local_path.is_dir() {
+            return Err(CoreError::InvalidConfig(format!(
+                "backup folder does not exist or is not a directory: {}",
+                local_path.display()
+            )));
+        }
+        for other in self.resolve_targets(None)? {
+            let mnt_raw = other.mount_point();
+            let mnt = std::fs::canonicalize(&mnt_raw).unwrap_or(mnt_raw);
+            if local_path.starts_with(&mnt) || mnt.starts_with(&local_path) {
+                return Err(CoreError::InvalidConfig(format!(
+                    "backup folder {} cannot overlap Google Drive mount point {}",
+                    local_path.display(),
+                    mnt.display()
+                )));
+            }
+        }
+
+        let mut list = rt.backup_folders();
+        if list.iter().any(|b| b.local_path == local_path) {
+            return Err(CoreError::InvalidConfig(format!(
+                "folder is already backed up: {}",
+                local_path.display()
+            )));
+        }
+        let existing_ids: Vec<String> = list.iter().map(|b| b.id.clone()).collect();
+        let id = make_backup_id(&local_path, &existing_ids);
+        let norm_remote = remote_path
+            .filter(|s| !s.trim().is_empty())
+            .map(|s| normalize_remote_path(&s))
+            .unwrap_or_else(|| default_backup_remote_path(&local_path));
+        let cfg_entry = BackupFolderConfig {
+            id,
+            local_path,
+            remote_path: norm_remote,
+            enabled: true,
+            mirror_deletions,
+        };
+        list.push(cfg_entry.clone());
+        rt.set_backup_folders(list.clone());
+        self.persist_account_backups(&rt.account_id, list)?;
+
+        let status = rt.backup_status(&cfg_entry);
+        let _ = self.events.send(IpcEvent::BackupsChanged);
+
+        let rt_bg = rt.clone();
+        tokio::spawn(async move {
+            if let Err(e) = scan_account_backups(&rt_bg).await {
+                warn!(account = %rt_bg.account_id, error = %e, "initial backup scan failed");
+            }
+        });
+
+        Ok(status)
+    }
+
+    pub fn remove_backup(&self, account_id: Option<&str>, backup_id: &str) -> CoreResult<()> {
+        let rt = self.resolve_one(account_id)?;
+        let mut list = rt.backup_folders();
+        let before = list.len();
+        list.retain(|b| b.id != backup_id);
+        if list.len() == before {
+            return Err(CoreError::NotFound(format!("unknown backup '{backup_id}'")));
+        }
+        rt.set_backup_folders(list.clone());
+        rt.backup_meta.write().unwrap().remove(backup_id);
+        rt.store.delete_backup_files_for_backup(backup_id)?;
+        self.persist_account_backups(&rt.account_id, list)?;
+        let _ = self.events.send(IpcEvent::BackupsChanged);
+        Ok(())
+    }
+
+    pub fn set_backup_enabled(
+        &self,
+        account_id: Option<&str>,
+        backup_id: &str,
+        enabled: bool,
+    ) -> CoreResult<()> {
+        let rt = self.resolve_one(account_id)?;
+        let mut list = rt.backup_folders();
+        let entry = list
+            .iter_mut()
+            .find(|b| b.id == backup_id)
+            .ok_or_else(|| CoreError::NotFound(format!("unknown backup '{backup_id}'")))?;
+        entry.enabled = enabled;
+        rt.set_backup_folders(list.clone());
+        self.persist_account_backups(&rt.account_id, list)?;
+        let _ = self.events.send(IpcEvent::BackupsChanged);
+        Ok(())
+    }
+
+    pub async fn run_backups_now(&self, account_id: Option<&str>) -> CoreResult<()> {
+        for rt in self.resolve_targets(account_id)? {
+            let _ = scan_account_backups(&rt).await?;
+            rt.engine.drain_uploads().await?;
+        }
+        let _ = self.events.send(IpcEvent::BackupsChanged);
+        Ok(())
+    }
+
+    fn persist_account_backups(
+        &self,
+        account_id: &str,
+        backups: Vec<BackupFolderConfig>,
+    ) -> CoreResult<()> {
+        let updated = {
+            let mut cfg = self.config.lock().unwrap();
+            if let Some(acc) = cfg.accounts.iter_mut().find(|a| a.id == account_id) {
+                acc.backup_folders = backups;
+            }
+            cfg.clone()
+        };
+        if let Some(ref path) = self.config_path {
+            updated.save(path)?;
+        }
+        Ok(())
+    }
 }
 
 fn spawn_account_background(rt: &Arc<AccountRuntime>, global_cancel: &CancellationToken) {
@@ -405,6 +583,27 @@ fn spawn_account_background(rt: &Arc<AccountRuntime>, global_cancel: &Cancellati
         tokio::select! {
             _ = global.cancelled() => rt_tok.cancel(),
             _ = rt_tok.cancelled() => {}
+        }
+    });
+    let rt_backup = rt.clone();
+    let cancel_backup = rt.cancel.clone();
+    let interval_secs = rt.poll_interval_secs.max(1);
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Skip the immediate startup tick; initial scan runs on demand or after one interval.
+        ticker.tick().await;
+        loop {
+            tokio::select! {
+                _ = cancel_backup.cancelled() => break,
+                _ = ticker.tick() => {
+                    if !rt_backup.engine.tracker().state().paused {
+                        if let Err(e) = scan_account_backups(&rt_backup).await {
+                            warn!(account = %rt_backup.account_id, error = %e, "periodic backup scan failed");
+                        }
+                    }
+                }
+            }
         }
     });
     rt.engine.clone().run_background(rt.cancel.clone());
@@ -509,6 +708,11 @@ fn build_account_runtime(
         account_id: acc.id.clone(),
         mount_point: RwLock::new(acc.mount_point.clone()),
         read_only: acc.read_only,
+        confirm_deletions: acc.confirm_deletions,
+        poll_interval_secs: cfg.poll_interval_secs,
+        backup_folders: RwLock::new(acc.backup_folders.clone()),
+        backup_meta: RwLock::new(HashMap::new()),
+        backup_scan_lock: Mutex::new(()),
         store,
         cache,
         engine,
@@ -763,6 +967,7 @@ impl DaemonController {
             }
             IpcRequest::SyncNow { account_id } => {
                 for rt in self.resolve_targets(account_id.as_deref())? {
+                    let _ = scan_account_backups(&rt).await?;
                     rt.engine.poll_once().await?;
                     rt.engine.drain_uploads().await?;
                 }
@@ -798,6 +1003,45 @@ impl DaemonController {
                 rt.engine
                     .resolve_pending_deletion(deletion_id, action)
                     .await?;
+                Ok(IpcResponse::Ok)
+            }
+            IpcRequest::ListBackups { account_id } => {
+                let backups = self.list_backups(account_id.as_deref())?;
+                Ok(IpcResponse::Backups { backups })
+            }
+            IpcRequest::AddBackup {
+                account_id,
+                local_path,
+                remote_path,
+                mirror_deletions,
+            } => {
+                let backup = self
+                    .add_backup(
+                        account_id.as_deref(),
+                        PathBuf::from(local_path),
+                        remote_path,
+                        mirror_deletions,
+                    )
+                    .await?;
+                Ok(IpcResponse::BackupAdded { backup })
+            }
+            IpcRequest::RemoveBackup {
+                account_id,
+                backup_id,
+            } => {
+                self.remove_backup(account_id.as_deref(), &backup_id)?;
+                Ok(IpcResponse::Ok)
+            }
+            IpcRequest::SetBackupEnabled {
+                account_id,
+                backup_id,
+                enabled,
+            } => {
+                self.set_backup_enabled(account_id.as_deref(), &backup_id, enabled)?;
+                Ok(IpcResponse::Ok)
+            }
+            IpcRequest::RunBackupsNow { account_id } => {
+                self.run_backups_now(account_id.as_deref()).await?;
                 Ok(IpcResponse::Ok)
             }
         }
@@ -946,10 +1190,291 @@ fn collect_offline_entries(
     Ok(())
 }
 
+fn normalize_remote_path(raw: &str) -> String {
+    let trimmed = raw.trim().trim_matches('/');
+    if trimmed.is_empty() {
+        "/Backups".to_string()
+    } else {
+        format!("/{trimmed}")
+    }
+}
+
+fn rel_path_key(rel: &Path) -> String {
+    rel.components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => s.to_str(),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn file_md5_hex(path: &Path) -> CoreResult<String> {
+    let mut f = std::fs::File::open(path)?;
+    let mut ctx = md5::Context::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        ctx.consume(&buf[..n]);
+    }
+    Ok(format!("{:x}", ctx.compute()))
+}
+
+/// Scans enabled local backup folders for `rt` without modifying or deleting the originals.
+/// Changed/new files are copied to dirty staging and queued for upload into `remote_path`.
+pub async fn scan_account_backups(rt: &Arc<AccountRuntime>) -> CoreResult<usize> {
+    if rt.read_only {
+        return Ok(0);
+    }
+    let _scan_guard = rt.backup_scan_lock.lock().await;
+    let enabled: Vec<BackupFolderConfig> = rt
+        .backup_folders()
+        .into_iter()
+        .filter(|b| b.enabled)
+        .collect();
+    if enabled.is_empty() {
+        return Ok(0);
+    }
+
+    let rt_bg = rt.clone();
+    let queued = tokio::task::spawn_blocking(move || -> CoreResult<usize> {
+        let now = Utc::now().timestamp();
+        let mut total_queued = 0usize;
+
+        for b in enabled {
+            if !b.local_path.exists() || !b.local_path.is_dir() {
+                rt_bg.backup_meta.write().unwrap().insert(
+                    b.id.clone(),
+                    (
+                        Some(now),
+                        Some(format!("folder unavailable: {}", b.local_path.display())),
+                    ),
+                );
+                continue;
+            }
+
+            let mut _dirs = Vec::new();
+            let mut files = Vec::new();
+            if let Err(e) = collect_offline_entries(&b.local_path, &b.local_path, &mut _dirs, &mut files) {
+                rt_bg
+                    .backup_meta
+                    .write()
+                    .unwrap()
+                    .insert(b.id.clone(), (Some(now), Some(e.to_string())));
+                continue;
+            }
+
+            let remote_base = Path::new(b.remote_path.trim_start_matches('/'));
+            let mut seen = HashSet::new();
+            let mut folder_err: Option<String> = None;
+
+            for rel_file in files {
+                let Some(name) = rel_file.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                let rel_key = rel_path_key(&rel_file);
+                if rel_key.is_empty() {
+                    continue;
+                }
+                seen.insert(rel_key.clone());
+
+                let abs_path = b.local_path.join(&rel_file);
+                let meta = match std::fs::metadata(&abs_path) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        folder_err = Some(e.to_string());
+                        continue;
+                    }
+                };
+                let size = meta.len();
+                let mtime = meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(now);
+
+                let tracked = rt_bg.store.get_backup_file(&b.id, &rel_key)?;
+                let tracked_live = tracked
+                    .as_ref()
+                    .and_then(|t| rt_bg.store.get_node(t.inode).ok().flatten())
+                    .is_some_and(|n| !n.trashed);
+
+                if let Some(ref tr) = tracked {
+                    if tracked_live && tr.size == size && tr.mtime == mtime {
+                        continue;
+                    }
+                }
+
+                let md5_hex = match file_md5_hex(&abs_path) {
+                    Ok(h) => h,
+                    Err(e) => {
+                        folder_err = Some(e.to_string());
+                        continue;
+                    }
+                };
+                if let Some(ref tr) = tracked {
+                    if tracked_live && tr.md5 == md5_hex {
+                        let _ = rt_bg.store.upsert_backup_file(&BackupFileRow {
+                            backup_id: b.id.clone(),
+                            rel_path: rel_key,
+                            inode: tr.inode,
+                            size,
+                            mtime,
+                            md5: md5_hex,
+                            last_seen_at: now,
+                        });
+                        continue;
+                    }
+                }
+
+                let parent_rel = match rel_file.parent() {
+                    Some(p) if !p.as_os_str().is_empty() => remote_base.join(p),
+                    _ => remote_base.to_path_buf(),
+                };
+                let parent_inode = ensure_store_folder(&rt_bg.store, &parent_rel)?;
+                let existing = rt_bg.store.lookup_child(parent_inode, name)?;
+                let node = if let Some(ex) = existing {
+                    if ex.kind != NodeKind::File || ex.read_only {
+                        continue;
+                    }
+                    ex
+                } else {
+                    rt_bg.store.create_local_node(
+                        parent_inode,
+                        name,
+                        NodeKind::File,
+                        "application/octet-stream",
+                    )?
+                };
+
+                let staging = rt_bg.cache.dirty_staging_path(node.inode, node.generation);
+                if let Some(parent) = staging.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                std::fs::copy(&abs_path, &staging)?;
+                let (staged_size, staged_md5, staging_path) =
+                    rt_bg.cache.finalize_dirty(node.inode)?;
+                rt_bg
+                    .store
+                    .mark_dirty(node.inode, staged_size, mtime, Some(&staged_md5))?;
+                rt_bg.store.cancel_content_uploads_for_inode(node.inode)?;
+
+                let (op_kind, payload) = if node.is_local_only_id() {
+                    (
+                        UploadOpKind::CreateFile,
+                        json!({
+                            "parent_inode": parent_inode,
+                            "name": node.name,
+                            "mime_type": node.mime_type,
+                            "total_size": staged_size,
+                            "staging_path": staging_path.to_string_lossy(),
+                            "local_md5": staged_md5,
+                            "mtime": mtime,
+                        }),
+                    )
+                } else {
+                    (
+                        UploadOpKind::UpdateContent,
+                        json!({
+                            "remote_id": node.remote_id,
+                            "name": node.name,
+                            "mime_type": node.mime_type,
+                            "total_size": staged_size,
+                            "staging_path": staging_path.to_string_lossy(),
+                            "local_md5": staged_md5,
+                            "mtime": mtime,
+                            "base_revision_id": node.revision_id,
+                            "base_md5": node.md5,
+                        }),
+                    )
+                };
+                rt_bg
+                    .store
+                    .enqueue_upload(node.inode, op_kind, &payload.to_string())?;
+                rt_bg.store.upsert_backup_file(&BackupFileRow {
+                    backup_id: b.id.clone(),
+                    rel_path: rel_key,
+                    inode: node.inode,
+                    size: staged_size,
+                    mtime,
+                    md5: staged_md5,
+                    last_seen_at: now,
+                })?;
+                total_queued += 1;
+            }
+
+            // Handle vanished local files.
+            for tr in rt_bg.store.list_backup_files(&b.id)? {
+                if !seen.contains(&tr.rel_path) {
+                    if b.mirror_deletions {
+                        if let Some(node) = rt_bg.store.get_node(tr.inode)? {
+                            if !node.trashed && !node.is_local_only_id() {
+                                let local_path = rt_bg
+                                    .store
+                                    .inode_to_path(node.inode)
+                                    .unwrap_or_else(|_| format!("/{}", node.display_name));
+                                rt_bg.store.cancel_uploads_for_inode(node.inode)?;
+                                rt_bg.store.trash_local_node(node.inode)?;
+                                rt_bg
+                                    .cache
+                                    .remove_dirty_staging(node.inode, node.generation);
+                                if rt_bg.confirm_deletions {
+                                    let del_id = rt_bg.store.insert_pending_deletion(
+                                        node.inode,
+                                        &node.remote_id,
+                                        &local_path,
+                                        node.kind,
+                                        node.size,
+                                    )?;
+                                    if let Ok(Some(rec)) = rt_bg.store.get_pending_deletion(del_id)
+                                    {
+                                        rt_bg.engine.tracker().emit_deletion_pending(rec);
+                                    }
+                                } else {
+                                    let payload = json!({ "remote_id": node.remote_id });
+                                    rt_bg.store.enqueue_upload(
+                                        node.inode,
+                                        UploadOpKind::Trash,
+                                        &payload.to_string(),
+                                    )?;
+                                }
+                                total_queued += 1;
+                            }
+                        }
+                    }
+                    rt_bg.store.delete_backup_file(&b.id, &tr.rel_path)?;
+                }
+            }
+
+            rt_bg
+                .backup_meta
+                .write()
+                .unwrap()
+                .insert(b.id.clone(), (Some(now), folder_err));
+        }
+
+        Ok(total_queued)
+    })
+    .await
+    .map_err(|e| CoreError::Other(format!("backup scan task panicked: {e}")))??;
+
+    if queued > 0 {
+        rt.sync_notify.notify_one();
+    }
+    Ok(queued)
+}
+
 fn ensure_store_folder(store: &Store, rel_dir: &Path) -> CoreResult<u64> {
     let mut parent = ROOT_INODE;
     for comp in rel_dir.components() {
-        let Some(name) = comp.as_os_str().to_str() else {
+        let Component::Normal(os_name) = comp else {
+            continue;
+        };
+        let Some(name) = os_name.to_str() else {
             continue;
         };
         if let Some(existing) = store.lookup_child(parent, name)? {

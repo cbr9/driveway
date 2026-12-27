@@ -20,6 +20,7 @@ drivevfs-store.workspace = true
 drivevfs-sync.workspace = true
 drivevfs-vfs.workspace = true
 fuse3.workspace = true
+md5.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true

@@ -102,6 +102,9 @@ struct Widgets {
     files_inner_stack: gtk::Stack,
     files_status: adw::StatusPage,
     files_list: gtk::ListBox,
+    // Backups page
+    backups_inner_stack: gtk::Stack,
+    backups_box: gtk::Box,
     // Activity page
     activity_inner_stack: gtk::Stack,
     activity_status: adw::StatusPage,
@@ -263,6 +266,9 @@ pub fn capture_screenshots(
             .stack
             .set_transition_type(gtk::StackTransitionType::None);
         ctrl.widgets
+            .backups_inner_stack
+            .set_transition_type(gtk::StackTransitionType::None);
+        ctrl.widgets
             .files_inner_stack
             .set_transition_type(gtk::StackTransitionType::None);
         ctrl.widgets
@@ -392,6 +398,7 @@ fn build_ui(
     let conflicts_badge = make_badge("pill-conflict");
     let deletions_badge = make_badge("pill-dirty");
     sidebar_list.append(&make_nav_row("folder-symbolic", "Files", None));
+    sidebar_list.append(&make_nav_row("drive-harddisk-symbolic", "Backups", None));
     sidebar_list.append(&make_nav_row(
         "network-transmit-receive-symbolic",
         "Activity",
@@ -579,6 +586,42 @@ fn build_ui(
     files_page.append(&crumb_row);
     files_page.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
     files_page.append(&files_inner_stack);
+
+    // --- Backups Page ---
+    let backups_box = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(18)
+        .build();
+    let backups_clamp = adw::Clamp::builder()
+        .maximum_size(860)
+        .margin_start(16)
+        .margin_end(16)
+        .margin_top(18)
+        .margin_bottom(24)
+        .child(&backups_box)
+        .build();
+    let backups_scroll = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .vexpand(true)
+        .child(&backups_clamp)
+        .build();
+    let empty_add_backup_btn = gtk::Button::builder()
+        .label("Add Local Folder…")
+        .halign(gtk::Align::Center)
+        .css_classes(["suggested-action", "pill"])
+        .build();
+    let backups_status = adw::StatusPage::builder()
+        .icon_name("drive-harddisk-symbolic")
+        .title("No Local Folders Backed Up")
+        .description(
+            "Back up individual local folders like ~/Documents or ~/Pictures to Google Drive without moving them into your FUSE mount.",
+        )
+        .child(&empty_add_backup_btn)
+        .build();
+    let backups_inner_stack = gtk::Stack::new();
+    backups_inner_stack.add_named(&backups_status, Some("empty"));
+    backups_inner_stack.add_named(&backups_scroll, Some("list"));
+    backups_inner_stack.set_visible_child_name("empty");
 
     // --- Activity Page ---
     let activity_box = gtk::Box::builder()
@@ -803,6 +846,7 @@ fn build_ui(
         .vexpand(true)
         .build();
     stack.add_named(&files_page, Some(Tab::Files.stack_name()));
+    stack.add_named(&backups_inner_stack, Some(Tab::Backups.stack_name()));
     stack.add_named(&activity_inner_stack, Some(Tab::Activity.stack_name()));
     stack.add_named(&conflicts_inner_stack, Some(Tab::Conflicts.stack_name()));
     stack.add_named(&deletions_inner_stack, Some(Tab::Deletions.stack_name()));
@@ -888,6 +932,8 @@ fn build_ui(
             files_inner_stack,
             files_status,
             files_list,
+            backups_inner_stack,
+            backups_box,
             activity_inner_stack,
             activity_status,
             activity_box,
@@ -1054,6 +1100,12 @@ fn build_ui(
         let c = ctrl.clone();
         add_account_btn.connect_clicked(move |_| {
             handle_message(&c, Message::ShowConnectAccountDialog);
+        });
+    }
+    {
+        let c = ctrl.clone();
+        empty_add_backup_btn.connect_clicked(move |_| {
+            handle_message(&c, Message::AddBackupFolder);
         });
     }
     {
@@ -1225,6 +1277,10 @@ fn refresh_all(ctrl: &Controller) {
     spawn_ipc(ctrl, move |c| async move {
         Message::DirLoaded(c.list_dir(a_dir, path).await.map_err(|e| e.to_string()))
     });
+    let a_bk = acc.clone();
+    spawn_ipc(ctrl, move |c| async move {
+        Message::BackupsLoaded(c.list_backups(a_bk).await.map_err(|e| e.to_string()))
+    });
     let a_tr = acc.clone();
     spawn_ipc(ctrl, move |c| async move {
         Message::TransfersLoaded(c.transfers(a_tr).await.map_err(|e| e.to_string()))
@@ -1293,7 +1349,8 @@ fn handle_message(ctrl: &Rc<Controller>, msg: Message) {
                 }
                 refresh_dir(ctrl);
             }
-            IpcEvent::AccountsChanged
+            IpcEvent::BackupsChanged
+            | IpcEvent::AccountsChanged
             | IpcEvent::ConflictResolved { .. }
             | IpcEvent::DeletionResolved { .. } => refresh_all(ctrl),
             IpcEvent::StatusChanged { .. }
@@ -1412,6 +1469,78 @@ fn handle_message(ctrl: &Rc<Controller>, msg: Message) {
                     .move_mount(acc, path_str.clone())
                     .await
                     .map(|_| format!("Moved Google Drive folder to {path_str}"))
+                    .map_err(|e| e.to_string());
+                Message::ActionDone(res)
+            });
+        }
+        Message::AddBackupFolder => {
+            let dialog = gtk::FileDialog::builder()
+                .title("Choose Local Folder to Back Up")
+                .modal(true)
+                .build();
+            if let Some(home) = std::env::var_os("HOME").map(PathBuf::from).filter(|p| p.exists()) {
+                dialog.set_initial_folder(Some(&gtk::gio::File::for_path(home)));
+            }
+            let c = ctrl.clone();
+            dialog.select_folder(
+                Some(&ctrl.window),
+                gtk::gio::Cancellable::NONE,
+                move |res| {
+                    if let Ok(file) = res {
+                        if let Some(path) = file.path() {
+                            handle_message(&c, Message::AddBackupConfirmed(path));
+                        }
+                    }
+                },
+            );
+        }
+        Message::AddBackupConfirmed(path) => {
+            let acc = ctrl.state.borrow().selected_account.clone();
+            let path_str = path.to_string_lossy().into_owned();
+            spawn_ipc(ctrl, move |c| async move {
+                let res = c
+                    .add_backup(acc, path_str, None, false)
+                    .await
+                    .map(|b| format!("Backing up {} → {}", b.local_path, b.remote_path))
+                    .map_err(|e| e.to_string());
+                Message::ActionDone(res)
+            });
+        }
+        Message::RemoveBackup(backup_id) => {
+            let acc = ctrl.state.borrow().selected_account.clone();
+            spawn_ipc(ctrl, move |c| async move {
+                let res = c
+                    .remove_backup(acc, backup_id.clone())
+                    .await
+                    .map(|_| format!("Stopped backing up '{backup_id}' (cloud files kept)"))
+                    .map_err(|e| e.to_string());
+                Message::ActionDone(res)
+            });
+        }
+        Message::ToggleBackupEnabled { backup_id, enabled } => {
+            let acc = ctrl.state.borrow().selected_account.clone();
+            spawn_ipc(ctrl, move |c| async move {
+                let res = c
+                    .set_backup_enabled(acc, backup_id.clone(), enabled)
+                    .await
+                    .map(|_| {
+                        if enabled {
+                            format!("Enabled backup '{backup_id}'")
+                        } else {
+                            format!("Paused backup '{backup_id}'")
+                        }
+                    })
+                    .map_err(|e| e.to_string());
+                Message::ActionDone(res)
+            });
+        }
+        Message::RunBackupsNow => {
+            let acc = ctrl.state.borrow().selected_account.clone();
+            spawn_ipc(ctrl, move |c| async move {
+                let res = c
+                    .run_backups_now(acc)
+                    .await
+                    .map(|_| "Backup scan completed".to_string())
                     .map_err(|e| e.to_string());
                 Message::ActionDone(res)
             });
@@ -1546,6 +1675,7 @@ fn render(ctrl: &Rc<Controller>) {
     w.content_title.set_title(st.tab.title());
     let subtitle = match st.tab {
         Tab::Files => st.current_path.as_str(),
+        Tab::Backups => "Back up local folders into My Drive",
         Tab::Activity => "Active uploads & downloads",
         Tab::Conflicts => "Resolve divergent edits",
         Tab::Deletions => "Confirm removal from Google Drive or restore",
@@ -1657,6 +1787,8 @@ fn render(ctrl: &Rc<Controller>) {
 
     // Files view
     render_files_view(ctrl, &st);
+    // Backups view
+    render_backups_view(ctrl, &st);
     // Activity view
     render_activity_view(&st, w);
     // Conflicts view
@@ -1822,6 +1954,121 @@ fn build_file_row(ctrl: &Rc<Controller>, node: &NodeSummary) -> adw::ActionRow {
     }
 
     row
+}
+
+fn render_backups_view(ctrl: &Rc<Controller>, st: &GuiState) {
+    clear_box(&ctrl.widgets.backups_box);
+    if st.backups.is_empty() {
+        ctrl.widgets.backups_inner_stack.set_visible_child_name("empty");
+        return;
+    }
+
+    let summary_group = adw::PreferencesGroup::builder()
+        .title("Local Folder Backups")
+        .description(
+            "Selected folders stay on your local disk and continuously back up into My Drive (/Backups/&lt;host&gt;/...).",
+        )
+        .build();
+    let summary_row = adw::ActionRow::builder()
+        .title(format!("{} folder(s) backed up", st.backups.len()))
+        .build();
+    let action_box = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(6)
+        .valign(gtk::Align::Center)
+        .build();
+    let add_btn = gtk::Button::builder()
+        .label("Add Local Folder…")
+        .css_classes(["suggested-action"])
+        .build();
+    {
+        let c = ctrl.clone();
+        add_btn.connect_clicked(move |_| {
+            handle_message(&c, Message::AddBackupFolder);
+        });
+    }
+    let run_btn = gtk::Button::builder()
+        .label("Back Up Now")
+        .build();
+    {
+        let c = ctrl.clone();
+        run_btn.connect_clicked(move |_| {
+            handle_message(&c, Message::RunBackupsNow);
+        });
+    }
+    action_box.append(&add_btn);
+    action_box.append(&run_btn);
+    summary_row.add_suffix(&action_box);
+    summary_group.add(&summary_row);
+    ctrl.widgets.backups_box.append(&summary_group);
+
+    let items_group = adw::PreferencesGroup::builder()
+        .title("Backed Up Folders")
+        .build();
+    let now = Utc::now().timestamp();
+    for b in &st.backups {
+        let state_text = if let Some(ref err) = b.last_error {
+            format!("Error: {err}")
+        } else if !b.enabled {
+            "Paused".to_string()
+        } else if let Some(ts) = b.last_scan_at {
+            format!("Scanned {}", format_relative_time(ts, now))
+        } else {
+            "Pending scan".to_string()
+        };
+        let sub = format!(
+            "→ {} · {} file(s) · {state_text}",
+            b.remote_path, b.tracked_files
+        );
+        let row = plain_action_row(&b.local_path, &sub);
+        row.add_prefix(&gtk::Image::from_icon_name("folder-symbolic"));
+
+        let controls = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(8)
+            .valign(gtk::Align::Center)
+            .build();
+        let sw = gtk::Switch::builder()
+            .active(b.enabled)
+            .valign(gtk::Align::Center)
+            .tooltip_text("Enable or pause folder backup")
+            .build();
+        {
+            let c = ctrl.clone();
+            let id = b.id.clone();
+            sw.connect_active_notify(move |switch| {
+                if c.suppress.get() {
+                    return;
+                }
+                handle_message(
+                    &c,
+                    Message::ToggleBackupEnabled {
+                        backup_id: id.clone(),
+                        enabled: switch.is_active(),
+                    },
+                );
+            });
+        }
+        let rm_btn = gtk::Button::builder()
+            .icon_name("user-trash-symbolic")
+            .css_classes(["flat"])
+            .valign(gtk::Align::Center)
+            .tooltip_text("Stop backing up folder (keeps files on Drive)")
+            .build();
+        {
+            let c = ctrl.clone();
+            let id = b.id.clone();
+            rm_btn.connect_clicked(move |_| {
+                handle_message(&c, Message::RemoveBackup(id.clone()));
+            });
+        }
+        controls.append(&sw);
+        controls.append(&rm_btn);
+        row.add_suffix(&controls);
+        items_group.add(&row);
+    }
+    ctrl.widgets.backups_box.append(&items_group);
+    ctrl.widgets.backups_inner_stack.set_visible_child_name("list");
 }
 
 fn render_activity_view(st: &GuiState, w: &Widgets) {
@@ -2421,6 +2668,7 @@ fn show_connect_account_dialog(ctrl: &Rc<Controller>) {
                     read_only: false,
                     use_file_keyring,
                     confirm_deletions: true,
+                    backup_folders: Vec::new(),
                 });
                 cfg.save(&cfg_path).map_err(|e| e.to_string())?;
                 let _ = IpcClient::new(sock).reload_config().await;

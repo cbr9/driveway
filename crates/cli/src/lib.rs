@@ -4,7 +4,8 @@ use std::sync::Arc;
 use clap::{Parser, Subcommand, ValueEnum};
 
 use drivevfs_core::config::{
-    default_config_path, AccountConfig, Config, DEFAULT_API_BASE_URL, DEFAULT_OAUTH_BASE_URL,
+    default_backup_remote_path, default_config_path, make_backup_id, AccountConfig,
+    BackupFolderConfig, Config, DEFAULT_API_BASE_URL, DEFAULT_OAUTH_BASE_URL,
 };
 use drivevfs_core::credentials::{CredentialStore, FileCredentialStore};
 use drivevfs_core::model::{ConflictResolution, PendingDeletionAction};
@@ -133,6 +134,46 @@ pub enum Command {
         #[arg(long)]
         account: Option<String>,
     },
+    Backup {
+        #[command(subcommand)]
+        action: BackupAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum BackupAction {
+    List {
+        #[arg(long)]
+        account: Option<String>,
+    },
+    Add {
+        local_path: PathBuf,
+        #[arg(long)]
+        remote_path: Option<String>,
+        #[arg(long)]
+        mirror_deletions: bool,
+        #[arg(long)]
+        account: Option<String>,
+    },
+    Remove {
+        backup_id: String,
+        #[arg(long)]
+        account: Option<String>,
+    },
+    Enable {
+        backup_id: String,
+        #[arg(long)]
+        account: Option<String>,
+    },
+    Disable {
+        backup_id: String,
+        #[arg(long)]
+        account: Option<String>,
+    },
+    Run {
+        #[arg(long)]
+        account: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -225,6 +266,7 @@ pub async fn run_cli(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
                 read_only: false,
                 use_file_keyring: file_keyring,
                 confirm_deletions: true,
+                backup_folders: Vec::new(),
             });
             cfg.save(&cfg_path)?;
             let _ = client.reload_config().await;
@@ -510,6 +552,191 @@ pub async fn run_cli(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
             std::process::Command::new("xdg-open").arg(&url).spawn()?;
             Ok(format!("Opened {url}"))
         }
+        Command::Backup { action } => match action {
+            BackupAction::List { account } => match client.list_backups(account.clone()).await {
+                Ok(backups) => {
+                    if cli.json {
+                        return Ok(serde_json::to_string_pretty(&backups)?);
+                    }
+                    if backups.is_empty() {
+                        return Ok("No local backup folders configured.".into());
+                    }
+                    let mut out = String::new();
+                    for b in backups {
+                        out.push_str(&format!(
+                            "[{}] {} -> {} enabled={} mirror_deletions={} files={}\n",
+                            b.id, b.local_path, b.remote_path, b.enabled, b.mirror_deletions, b.tracked_files
+                        ));
+                    }
+                    Ok(out.trim_end().to_string())
+                }
+                Err(_) => {
+                    let target = find_account_ref(&cfg, account.as_deref())?;
+                    if cli.json {
+                        return Ok(serde_json::to_string_pretty(&target.backup_folders)?);
+                    }
+                    if target.backup_folders.is_empty() {
+                        return Ok("No local backup folders configured.".into());
+                    }
+                    let mut out = String::new();
+                    for b in &target.backup_folders {
+                        out.push_str(&format!(
+                            "[{}] {} -> {} enabled={} mirror_deletions={}\n",
+                            b.id,
+                            b.local_path.display(),
+                            b.remote_path,
+                            b.enabled,
+                            b.mirror_deletions
+                        ));
+                    }
+                    Ok(out.trim_end().to_string())
+                }
+            },
+            BackupAction::Add {
+                local_path,
+                remote_path,
+                mirror_deletions,
+                account,
+            } => {
+                let local_str = local_path.to_string_lossy().into_owned();
+                if let Ok(b) = client
+                    .add_backup(
+                        account.clone(),
+                        local_str.clone(),
+                        remote_path.clone(),
+                        mirror_deletions,
+                    )
+                    .await
+                {
+                    if cli.json {
+                        return Ok(serde_json::to_string_pretty(&b)?);
+                    }
+                    return Ok(format!(
+                        "Added backup '{}' ({} -> {})",
+                        b.id, b.local_path, b.remote_path
+                    ));
+                }
+                let abs = std::fs::canonicalize(&local_path).unwrap_or(local_path);
+                if !abs.is_dir() {
+                    return Err(format!("backup folder does not exist or is not a directory: {}", abs.display()).into());
+                }
+                if cfg.accounts.iter().any(|a| abs.starts_with(&a.mount_point) || a.mount_point.starts_with(&abs)) {
+                    return Err("backup folder cannot overlap a Google Drive mount point".into());
+                }
+                let target = find_account_mut(&mut cfg, account.as_deref())?;
+                if target.backup_folders.iter().any(|b| b.local_path == abs) {
+                    return Err(format!("folder is already backed up: {}", abs.display()).into());
+                }
+                let existing_ids: Vec<String> =
+                    target.backup_folders.iter().map(|b| b.id.clone()).collect();
+                let id = make_backup_id(&abs, &existing_ids);
+                let remote = remote_path.unwrap_or_else(|| default_backup_remote_path(&abs));
+                let entry = BackupFolderConfig {
+                    id: id.clone(),
+                    local_path: abs.clone(),
+                    remote_path: remote.clone(),
+                    enabled: true,
+                    mirror_deletions,
+                };
+                target.backup_folders.push(entry);
+                cfg.save(&cfg_path)?;
+                Ok(format!(
+                    "Added backup '{id}' in config ({} -> {remote})",
+                    abs.display()
+                ))
+            }
+            BackupAction::Remove { backup_id, account } => {
+                if client
+                    .remove_backup(account.clone(), backup_id.clone())
+                    .await
+                    .is_ok()
+                {
+                    return Ok(format!("Removed backup '{backup_id}' (cloud files preserved)."));
+                }
+                let target = find_account_mut(&mut cfg, account.as_deref())?;
+                let before = target.backup_folders.len();
+                target.backup_folders.retain(|b| b.id != backup_id);
+                if target.backup_folders.len() == before {
+                    return Err(format!("unknown backup '{backup_id}'").into());
+                }
+                cfg.save(&cfg_path)?;
+                Ok(format!(
+                    "Removed backup '{backup_id}' from config (cloud files preserved)."
+                ))
+            }
+            BackupAction::Enable { backup_id, account } => {
+                if client
+                    .set_backup_enabled(account.clone(), backup_id.clone(), true)
+                    .await
+                    .is_ok()
+                {
+                    return Ok(format!("Enabled backup '{backup_id}'."));
+                }
+                let target = find_account_mut(&mut cfg, account.as_deref())?;
+                let b = target
+                    .backup_folders
+                    .iter_mut()
+                    .find(|b| b.id == backup_id)
+                    .ok_or_else(|| format!("unknown backup '{backup_id}'"))?;
+                b.enabled = true;
+                cfg.save(&cfg_path)?;
+                Ok(format!("Enabled backup '{backup_id}' in config."))
+            }
+            BackupAction::Disable { backup_id, account } => {
+                if client
+                    .set_backup_enabled(account.clone(), backup_id.clone(), false)
+                    .await
+                    .is_ok()
+                {
+                    return Ok(format!("Disabled backup '{backup_id}'."));
+                }
+                let target = find_account_mut(&mut cfg, account.as_deref())?;
+                let b = target
+                    .backup_folders
+                    .iter_mut()
+                    .find(|b| b.id == backup_id)
+                    .ok_or_else(|| format!("unknown backup '{backup_id}'"))?;
+                b.enabled = false;
+                cfg.save(&cfg_path)?;
+                Ok(format!("Disabled backup '{backup_id}' in config."))
+            }
+            BackupAction::Run { account } => {
+                client.run_backups_now(account).await?;
+                Ok("Backup scan and upload complete.".into())
+            }
+        },
+    }
+}
+
+fn find_account_ref<'a>(
+    cfg: &'a Config,
+    account: Option<&str>,
+) -> Result<&'a AccountConfig, Box<dyn std::error::Error>> {
+    if let Some(id) = account {
+        cfg.accounts
+            .iter()
+            .find(|a| a.id == id)
+            .ok_or_else(|| format!("unknown account '{id}'").into())
+    } else {
+        cfg.accounts
+            .first()
+            .ok_or_else(|| "no accounts configured".into())
+    }
+}
+
+fn find_account_mut<'a>(
+    cfg: &'a mut Config,
+    account: Option<&str>,
+) -> Result<&'a mut AccountConfig, Box<dyn std::error::Error>> {
+    if let Some(id) = account {
+        cfg.accounts
+            .iter_mut()
+            .find(|a| a.id == id)
+            .ok_or_else(|| format!("unknown account '{id}'").into())
+    } else {
+        cfg.accounts
+            .first_mut()
+            .ok_or_else(|| "no accounts configured".into())
     }
 }
 

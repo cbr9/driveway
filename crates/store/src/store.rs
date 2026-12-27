@@ -75,6 +75,17 @@ pub struct CacheChunkRow {
     pub last_accessed_at: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupFileRow {
+    pub backup_id: String,
+    pub rel_path: String,
+    pub inode: u64,
+    pub size: u64,
+    pub mtime: i64,
+    pub md5: String,
+    pub last_seen_at: i64,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CacheStats {
     pub total_bytes: u64,
@@ -1783,6 +1794,106 @@ impl Store {
         .map_err(db_err)?;
         Ok(())
     }
+
+    pub fn get_backup_file(
+        &self,
+        backup_id: &str,
+        rel_path: &str,
+    ) -> CoreResult<Option<BackupFileRow>> {
+        let conn = self.lock();
+        conn.query_row(
+            "SELECT backup_id, rel_path, inode, size, mtime, md5, last_seen_at
+             FROM backup_files WHERE backup_id = ?1 AND rel_path = ?2",
+            params![backup_id, rel_path],
+            row_to_backup_file,
+        )
+        .optional()
+        .map_err(db_err)
+    }
+
+    pub fn upsert_backup_file(&self, row: &BackupFileRow) -> CoreResult<()> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO backup_files (backup_id, rel_path, inode, size, mtime, md5, last_seen_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(backup_id, rel_path) DO UPDATE SET
+                 inode = excluded.inode,
+                 size = excluded.size,
+                 mtime = excluded.mtime,
+                 md5 = excluded.md5,
+                 last_seen_at = excluded.last_seen_at",
+            params![
+                row.backup_id,
+                row.rel_path,
+                row.inode as i64,
+                row.size as i64,
+                row.mtime,
+                row.md5,
+                row.last_seen_at,
+            ],
+        )
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub fn list_backup_files(&self, backup_id: &str) -> CoreResult<Vec<BackupFileRow>> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT backup_id, rel_path, inode, size, mtime, md5, last_seen_at
+                 FROM backup_files WHERE backup_id = ?1 ORDER BY rel_path ASC",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([backup_id], row_to_backup_file)
+            .map_err(db_err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(db_err)?);
+        }
+        Ok(out)
+    }
+
+    pub fn delete_backup_file(&self, backup_id: &str, rel_path: &str) -> CoreResult<()> {
+        let conn = self.lock();
+        conn.execute(
+            "DELETE FROM backup_files WHERE backup_id = ?1 AND rel_path = ?2",
+            params![backup_id, rel_path],
+        )
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub fn delete_backup_files_for_backup(&self, backup_id: &str) -> CoreResult<()> {
+        let conn = self.lock();
+        conn.execute("DELETE FROM backup_files WHERE backup_id = ?1", [backup_id])
+            .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub fn count_backup_files(&self, backup_id: &str) -> CoreResult<usize> {
+        let conn = self.lock();
+        let n: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM backup_files WHERE backup_id = ?1",
+                [backup_id],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        Ok(n as usize)
+    }
+}
+
+fn row_to_backup_file(r: &Row<'_>) -> rusqlite::Result<BackupFileRow> {
+    Ok(BackupFileRow {
+        backup_id: r.get(0)?,
+        rel_path: r.get(1)?,
+        inode: r.get::<_, i64>(2)? as u64,
+        size: r.get::<_, i64>(3)? as u64,
+        mtime: r.get(4)?,
+        md5: r.get(5)?,
+        last_seen_at: r.get(6)?,
+    })
 }
 
 const NODE_SELECT: &str = "
@@ -2280,5 +2391,41 @@ mod tests {
         s.update_pending_deletion_status(del_id, PendingDeletionStatus::Restored)
             .unwrap();
         assert!(s.list_pending_deletions().unwrap().is_empty());
+    }
+
+    #[test]
+    fn backup_files_tracking_lifecycle() {
+        let s = test_store();
+        let row = BackupFileRow {
+            backup_id: "docs".into(),
+            rel_path: "sub/a.txt".into(),
+            inode: 101,
+            size: 42,
+            mtime: 1000,
+            md5: "abc".into(),
+            last_seen_at: 2000,
+        };
+        s.upsert_backup_file(&row).unwrap();
+        assert_eq!(s.count_backup_files("docs").unwrap(), 1);
+        assert_eq!(
+            s.get_backup_file("docs", "sub/a.txt").unwrap(),
+            Some(row.clone())
+        );
+
+        let updated = BackupFileRow {
+            size: 84,
+            md5: "def".into(),
+            ..row
+        };
+        s.upsert_backup_file(&updated).unwrap();
+        assert_eq!(s.count_backup_files("docs").unwrap(), 1);
+        assert_eq!(s.list_backup_files("docs").unwrap()[0].md5, "def");
+
+        s.delete_backup_file("docs", "sub/a.txt").unwrap();
+        assert_eq!(s.count_backup_files("docs").unwrap(), 0);
+
+        s.upsert_backup_file(&updated).unwrap();
+        s.delete_backup_files_for_backup("docs").unwrap();
+        assert_eq!(s.count_backup_files("docs").unwrap(), 0);
     }
 }

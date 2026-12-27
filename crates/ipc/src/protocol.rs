@@ -54,6 +54,19 @@ pub struct CacheStatsReport {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupFolderStatus {
+    pub id: String,
+    pub account_id: String,
+    pub local_path: String,
+    pub remote_path: String,
+    pub enabled: bool,
+    pub mirror_deletions: bool,
+    pub tracked_files: usize,
+    pub last_scan_at: Option<i64>,
+    pub last_error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PruneResult {
     pub freed_bytes: u64,
     pub removed_chunks: usize,
@@ -121,6 +134,27 @@ pub enum IpcRequest {
         deletion_id: i64,
         action: PendingDeletionAction,
     },
+    ListBackups {
+        account_id: Option<String>,
+    },
+    AddBackup {
+        account_id: Option<String>,
+        local_path: String,
+        remote_path: Option<String>,
+        mirror_deletions: bool,
+    },
+    RemoveBackup {
+        account_id: Option<String>,
+        backup_id: String,
+    },
+    SetBackupEnabled {
+        account_id: Option<String>,
+        backup_id: String,
+        enabled: bool,
+    },
+    RunBackupsNow {
+        account_id: Option<String>,
+    },
     ReloadConfig,
     SubscribeEvents,
 }
@@ -137,6 +171,8 @@ pub enum IpcResponse {
     Transfers { transfers: Vec<TransferStatus> },
     Conflicts { conflicts: Vec<ConflictRecord> },
     PendingDeletions { deletions: Vec<PendingDeletionRecord> },
+    Backups { backups: Vec<BackupFolderStatus> },
+    BackupAdded { backup: BackupFolderStatus },
     CacheStats { stats: Vec<CacheStatsReport> },
     Pruned(PruneResult),
     Subscribed,
@@ -165,5 +201,6 @@ pub enum IpcEvent {
         deletion_id: i64,
         restored: bool,
     },
+    BackupsChanged,
     AccountsChanged,
 }

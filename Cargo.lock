@@ -582,6 +582,7 @@ dependencies = [
  "drivevfs-vfs",
  "fuse3",
  "libc",
+ "md5",
  "serde_json",
  "tempfile",
  "tokio",

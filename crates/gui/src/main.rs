@@ -124,7 +124,9 @@ async fn run_tray_loop(
                         | IpcEvent::AccountsChanged => {
                             refresh_tray_status(&handle, &client).await;
                         }
-                        IpcEvent::TransferUpdated(_) | IpcEvent::TransferRemoved { .. } => {}
+                        IpcEvent::TransferUpdated(_)
+                        | IpcEvent::TransferRemoved { .. }
+                        | IpcEvent::BackupsChanged => {}
                     }
                 }
             }

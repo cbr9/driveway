@@ -136,6 +136,17 @@ pub fn migrate(conn: &Connection) -> CoreResult<()> {
 
         CREATE INDEX IF NOT EXISTS idx_pending_deletions_status
             ON pending_deletions(status, detected_at);
+
+        CREATE TABLE IF NOT EXISTS backup_files (
+            backup_id    TEXT NOT NULL,
+            rel_path     TEXT NOT NULL,
+            inode        INTEGER NOT NULL,
+            size         INTEGER NOT NULL,
+            mtime        INTEGER NOT NULL,
+            md5          TEXT NOT NULL,
+            last_seen_at INTEGER NOT NULL,
+            PRIMARY KEY (backup_id, rel_path)
+        );
         ",
     )
     .map_err(db_err)?;

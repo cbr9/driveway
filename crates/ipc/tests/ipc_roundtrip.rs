@@ -172,6 +172,43 @@ fn wire_format_contract_matches_external_clients() {
             "resolve_deletion",
             vec!["account_id", "deletion_id", "action"],
         ),
+        (
+            IpcRequest::ListBackups { account_id: None },
+            "list_backups",
+            vec!["account_id"],
+        ),
+        (
+            IpcRequest::AddBackup {
+                account_id: Some("personal".into()),
+                local_path: "/home/u/Documents".into(),
+                remote_path: Some("/Backups/host/Documents".into()),
+                mirror_deletions: false,
+            },
+            "add_backup",
+            vec!["account_id", "local_path", "remote_path", "mirror_deletions"],
+        ),
+        (
+            IpcRequest::RemoveBackup {
+                account_id: None,
+                backup_id: "documents".into(),
+            },
+            "remove_backup",
+            vec!["account_id", "backup_id"],
+        ),
+        (
+            IpcRequest::SetBackupEnabled {
+                account_id: None,
+                backup_id: "documents".into(),
+                enabled: false,
+            },
+            "set_backup_enabled",
+            vec!["account_id", "backup_id", "enabled"],
+        ),
+        (
+            IpcRequest::RunBackupsNow { account_id: None },
+            "run_backups_now",
+            vec!["account_id"],
+        ),
     ];
 
     for (req, expected_op, expected_keys) in reqs {
@@ -265,4 +302,21 @@ fn wire_format_contract_matches_external_clients() {
     .unwrap();
     assert_eq!(err_val["kind"].as_str(), Some("error"));
     assert_eq!(err_val["message"].as_str(), Some("boom"));
+
+    let backup_val: Value = serde_json::to_value(IpcResponse::BackupAdded {
+        backup: drivevfs_ipc::BackupFolderStatus {
+            id: "docs".into(),
+            account_id: "personal".into(),
+            local_path: "/home/u/Docs".into(),
+            remote_path: "/Backups/host/Docs".into(),
+            enabled: true,
+            mirror_deletions: false,
+            tracked_files: 12,
+            last_scan_at: Some(100),
+            last_error: None,
+        },
+    })
+    .unwrap();
+    assert_eq!(backup_val["kind"].as_str(), Some("backup_added"));
+    assert_eq!(backup_val["backup"]["id"].as_str(), Some("docs"));
 }

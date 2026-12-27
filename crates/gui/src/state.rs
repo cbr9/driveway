@@ -6,7 +6,9 @@ use drivevfs_core::model::{
     ConflictRecord, ConflictResolution, LocalState, PendingDeletionAction, PendingDeletionRecord,
     TransferStatus,
 };
-use drivevfs_ipc::{AccountStatus, CacheStatsReport, IpcEvent, NodeSummary, PruneResult};
+use drivevfs_ipc::{
+    AccountStatus, BackupFolderStatus, CacheStatsReport, IpcEvent, NodeSummary, PruneResult,
+};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -78,6 +80,7 @@ impl ThemePreference {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     Files,
+    Backups,
     Activity,
     Conflicts,
     Deletions,
@@ -87,6 +90,7 @@ pub enum Tab {
 impl Tab {
     pub const ALL: &'static [Self] = &[
         Self::Files,
+        Self::Backups,
         Self::Activity,
         Self::Conflicts,
         Self::Deletions,
@@ -96,6 +100,7 @@ impl Tab {
     pub fn title(self) -> &'static str {
         match self {
             Self::Files => "Files",
+            Self::Backups => "Backups",
             Self::Activity => "Activity",
             Self::Conflicts => "Conflicts",
             Self::Deletions => "Deletions",
@@ -106,6 +111,7 @@ impl Tab {
     pub fn stack_name(self) -> &'static str {
         match self {
             Self::Files => "files",
+            Self::Backups => "backups",
             Self::Activity => "activity",
             Self::Conflicts => "conflicts",
             Self::Deletions => "deletions",
@@ -115,10 +121,11 @@ impl Tab {
 
     pub fn from_index(index: i32) -> Self {
         match index {
-            1 => Self::Activity,
-            2 => Self::Conflicts,
-            3 => Self::Deletions,
-            4 => Self::Settings,
+            1 => Self::Backups,
+            2 => Self::Activity,
+            3 => Self::Conflicts,
+            4 => Self::Deletions,
+            5 => Self::Settings,
             _ => Self::Files,
         }
     }
@@ -162,6 +169,7 @@ pub enum Message {
     RefreshAll,
     StatusLoaded(Result<Vec<AccountStatus>, String>),
     DirLoaded(Result<Vec<NodeSummary>, String>),
+    BackupsLoaded(Result<Vec<BackupFolderStatus>, String>),
     TransfersLoaded(Result<Vec<TransferStatus>, String>),
     ConflictsLoaded(Result<Vec<ConflictRecord>, String>),
     DeletionsLoaded(Result<Vec<PendingDeletionRecord>, String>),
@@ -182,6 +190,14 @@ pub enum Message {
     ResolveAllDeletions(PendingDeletionAction),
     MoveMountFolder,
     MoveMountConfirmed(PathBuf),
+    AddBackupFolder,
+    AddBackupConfirmed(PathBuf),
+    RemoveBackup(String),
+    ToggleBackupEnabled {
+        backup_id: String,
+        enabled: bool,
+    },
+    RunBackupsNow,
     SyncNow,
     TogglePause,
     HighMbChanged(String),
@@ -217,6 +233,7 @@ pub struct GuiState {
     pub entries: Vec<NodeSummary>,
     pub search_query: String,
     pub file_filter: FileFilter,
+    pub backups: Vec<BackupFolderStatus>,
     pub transfers: Vec<TransferStatus>,
     pub conflicts: Vec<ConflictRecord>,
     pub pending_deletions: Vec<PendingDeletionRecord>,
@@ -240,6 +257,7 @@ impl GuiState {
             entries: Vec::new(),
             search_query: String::new(),
             file_filter: FileFilter::All,
+            backups: Vec::new(),
             transfers: Vec::new(),
             conflicts: Vec::new(),
             pending_deletions: Vec::new(),
@@ -383,6 +401,9 @@ impl GuiState {
                 self.status_banner = format!("Directory error: {e}");
                 self.banner_is_error = true;
             }
+            Message::BackupsLoaded(Ok(list)) => {
+                self.backups = list.clone();
+            }
             Message::TransfersLoaded(Ok(t)) => {
                 self.transfers = t.clone();
             }
@@ -471,7 +492,7 @@ impl GuiState {
                         }
                     }
                 }
-                IpcEvent::AccountsChanged => {}
+                IpcEvent::BackupsChanged | IpcEvent::AccountsChanged => {}
             },
             Message::ActionDone(Ok(text)) => {
                 self.status_banner = text.clone();
@@ -724,11 +745,28 @@ mod tests {
     fn handles_deletions_tab_and_pending_deletion_events() {
         use drivevfs_core::model::PendingDeletionStatus;
 
-        assert_eq!(Tab::from_index(3), Tab::Deletions);
-        assert_eq!(Tab::from_index(4), Tab::Settings);
+        assert_eq!(Tab::from_index(1), Tab::Backups);
+        assert_eq!(Tab::from_index(2), Tab::Activity);
+        assert_eq!(Tab::from_index(3), Tab::Conflicts);
+        assert_eq!(Tab::from_index(4), Tab::Deletions);
+        assert_eq!(Tab::from_index(5), Tab::Settings);
+        assert_eq!(Tab::Backups.stack_name(), "backups");
         assert_eq!(Tab::Deletions.stack_name(), "deletions");
 
         let mut st = GuiState::new(PathBuf::from("/tmp/d.sock"));
+        st.apply_pure(&Message::BackupsLoaded(Ok(vec![BackupFolderStatus {
+            id: "docs".into(),
+            account_id: "personal".into(),
+            local_path: "/home/me/Documents".into(),
+            remote_path: "/Backups/box/Documents".into(),
+            enabled: true,
+            mirror_deletions: false,
+            tracked_files: 3,
+            last_scan_at: Some(10),
+            last_error: None,
+        }])));
+        assert_eq!(st.backups.len(), 1);
+        assert_eq!(st.backups[0].tracked_files, 3);
         st.apply_pure(&Message::StatusLoaded(Ok(vec![AccountStatus {
             account_id: "personal".into(),
             email: "me@example.com".into(),

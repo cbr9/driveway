@@ -15,6 +15,66 @@ pub const DEFAULT_CACHE_LOW_WATERMARK_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 pub const DEFAULT_POLL_INTERVAL_SECS: u64 = 15;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackupFolderConfig {
+    pub id: String,
+    pub local_path: PathBuf,
+    pub remote_path: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub mirror_deletions: bool,
+}
+
+pub fn default_backup_remote_path(local_path: &Path) -> String {
+    let raw_name = local_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("folder");
+    let sanitized = crate::disambiguate::sanitize_name(raw_name);
+    let folder = if sanitized.is_empty() || sanitized == "." || sanitized == ".." {
+        "folder"
+    } else {
+        sanitized.as_str()
+    };
+    format!("/Backups/{}/{}", crate::sys::current_hostname(), folder)
+}
+
+pub fn make_backup_id(local_path: &Path, existing_ids: &[String]) -> String {
+    let raw = local_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("folder");
+    let mut base = String::new();
+    let mut prev_dash = false;
+    for ch in raw.chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_alphanumeric() {
+            base.push(lower);
+            prev_dash = false;
+        } else if !prev_dash && !base.is_empty() {
+            base.push('-');
+            prev_dash = true;
+        }
+    }
+    let base = base.trim_matches('-');
+    let slug = if base.is_empty() { "folder" } else { base };
+    if !existing_ids.iter().any(|id| id == slug) {
+        return slug.to_string();
+    }
+    for n in 2..1000 {
+        let cand = format!("{slug}-{n}");
+        if !existing_ids.iter().any(|id| id == &cand) {
+            return cand;
+        }
+    }
+    let suffix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{slug}-{suffix}")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountConfig {
     pub id: String,
     #[serde(default)]
@@ -37,6 +97,8 @@ pub struct AccountConfig {
     pub use_file_keyring: bool,
     #[serde(default = "default_true")]
     pub confirm_deletions: bool,
+    #[serde(default)]
+    pub backup_folders: Vec<BackupFolderConfig>,
 }
 
 fn default_api_base_url() -> String {
@@ -239,11 +301,27 @@ mod tests {
             read_only: false,
             use_file_keyring: false,
             confirm_deletions: true,
+            backup_folders: vec![BackupFolderConfig {
+                id: "documents".into(),
+                local_path: dir.path().join("Documents"),
+                remote_path: "/Backups/host/Documents".into(),
+                enabled: true,
+                mirror_deletions: false,
+            }],
         });
 
         cfg.save(&path).unwrap();
         let loaded = Config::load(&path).unwrap();
         assert_eq!(loaded, cfg);
+
+        let default_remote = default_backup_remote_path(Path::new("/home/u/Documents"));
+        assert!(default_remote.starts_with("/Backups/"));
+        assert!(default_remote.ends_with("/Documents"));
+        assert_eq!(make_backup_id(Path::new("/home/u/My Docs"), &[]), "my-docs");
+        assert_eq!(
+            make_backup_id(Path::new("/home/u/My Docs"), &["my-docs".into()]),
+            "my-docs-2"
+        );
     }
 
     #[test]

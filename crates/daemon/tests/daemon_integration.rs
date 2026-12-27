@@ -62,6 +62,7 @@ async fn multi_account_daemon_serves_all_ipc_operations() {
                 read_only: false,
                 use_file_keyring: false,
                 confirm_deletions: true,
+                backup_folders: Vec::new(),
             },
             AccountConfig {
                 id: "work".into(),
@@ -76,6 +77,7 @@ async fn multi_account_daemon_serves_all_ipc_operations() {
                 read_only: false,
                 use_file_keyring: false,
                 confirm_deletions: true,
+                backup_folders: Vec::new(),
             },
         ],
     };
@@ -199,6 +201,7 @@ async fn multi_account_daemon_serves_all_ipc_operations() {
     task.await.unwrap();
 }
 
+
 #[tokio::test]
 async fn set_cache_limits_persists_and_reload_config_updates_accounts() {
     let dir = tempfile::tempdir().unwrap();
@@ -246,6 +249,7 @@ async fn set_cache_limits_persists_and_reload_config_updates_accounts() {
             read_only: false,
             use_file_keyring: false,
             confirm_deletions: true,
+            backup_folders: Vec::new(),
         }],
     };
     cfg.save(&cfg_path).unwrap();
@@ -291,6 +295,7 @@ async fn set_cache_limits_persists_and_reload_config_updates_accounts() {
         read_only: false,
         use_file_keyring: false,
         confirm_deletions: true,
+        backup_folders: Vec::new(),
     });
     cfg.save(&cfg_path).unwrap();
     client.reload_config().await.unwrap();
@@ -320,6 +325,7 @@ async fn set_cache_limits_persists_and_reload_config_updates_accounts() {
     cancel.cancel();
     task.await.unwrap();
 }
+
 
 #[tokio::test]
 async fn offline_files_ingested_before_mount_and_synced() {
@@ -364,6 +370,7 @@ async fn offline_files_ingested_before_mount_and_synced() {
             read_only: false,
             use_file_keyring: false,
             confirm_deletions: true,
+            backup_folders: Vec::new(),
         }],
     };
     let controller =
@@ -428,6 +435,7 @@ async fn move_mount_relocates_folder_and_persists_config() {
             read_only: false,
             use_file_keyring: false,
             confirm_deletions: true,
+            backup_folders: Vec::new(),
         }],
     };
     cfg.save(&cfg_path).unwrap();
@@ -479,6 +487,7 @@ async fn move_mount_relocates_folder_and_persists_config() {
     task.await.unwrap();
 }
 
+
 #[tokio::test]
 async fn delete_confirmation_can_restore_or_trash_remote() {
     let dir = tempfile::tempdir().unwrap();
@@ -521,6 +530,7 @@ async fn delete_confirmation_can_restore_or_trash_remote() {
             read_only: false,
             use_file_keyring: false,
             confirm_deletions: true,
+            backup_folders: Vec::new(),
         }],
     };
     let controller = Arc::new(
@@ -569,6 +579,151 @@ async fn delete_confirmation_can_restore_or_trash_remote() {
     assert!(srv.get_file_by_name(&srv.root_id(), "keep.txt").is_some());
     assert!(srv.get_file_by_name(&srv.root_id(), "drop.txt").is_none());
     assert!(client.pending_deletions(Some("acc1".into())).await.unwrap().is_empty());
+
+    cancel.cancel();
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn local_folder_backup_syncs_new_and_modified_files_without_touching_originals() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = MockGDriveServer::start().await;
+    let mnt = dir.path().join("mnt");
+    std::fs::create_dir_all(&mnt).unwrap();
+
+    let docs = dir.path().join("Documents");
+    std::fs::create_dir_all(docs.join("sub")).unwrap();
+    std::fs::write(docs.join("a.txt"), b"hello v1").unwrap();
+    std::fs::write(docs.join("sub/b.txt"), b"nested backup").unwrap();
+
+    let creds = Arc::new(MemoryCredentialStore::new());
+    creds
+        .save_tokens(
+            "acc1",
+            &OAuthTokens {
+                access_token: "tok".into(),
+                refresh_token: "ref".into(),
+                expires_at: Utc::now().timestamp() + 3600,
+            },
+        )
+        .await
+        .unwrap();
+
+    let sock = dir.path().join("bk.sock");
+    let cfg_path = dir.path().join("config.toml");
+    let cfg = Config {
+        cache_dir: dir.path().join("cache"),
+        data_dir: dir.path().join("data"),
+        ipc_socket_path: sock.clone(),
+        chunk_size_bytes: 1024,
+        upload_chunk_bytes: 256 * 1024,
+        poll_interval_secs: 60,
+        cache_high_watermark_bytes: 1024 * 1024,
+        cache_low_watermark_bytes: 512 * 1024,
+        accounts: vec![AccountConfig {
+            id: "acc1".into(),
+            email: "u@example.com".into(),
+            mount_point: mnt.clone(),
+            oauth_client_id: "cid".into(),
+            oauth_client_secret: None,
+            api_base_url: srv.base_url(),
+            oauth_base_url: srv.base_url(),
+            include_shared_drives: true,
+            include_shared_with_me: true,
+            read_only: false,
+            use_file_keyring: false,
+            confirm_deletions: true,
+            backup_folders: Vec::new(),
+        }],
+    };
+    cfg.save(&cfg_path).unwrap();
+
+    let controller = Arc::new(
+        DaemonController::from_config_with_path(
+            &cfg,
+            Some(cfg_path.clone()),
+            RetryPolicy::fast_for_tests(),
+            Some(creds),
+        )
+        .unwrap(),
+    );
+    controller.initial_sync_all().await;
+
+    let server = IpcServer::new(sock.clone(), controller.clone());
+    let listener = server.bind().unwrap();
+    let cancel = CancellationToken::new();
+    let c2 = cancel.clone();
+    let task = tokio::spawn(async move { server.serve_listener(listener, c2).await.unwrap() });
+
+    let client = IpcClient::new(sock);
+
+    // Reject a folder inside the mount point.
+    let inside = mnt.join("inner");
+    std::fs::create_dir_all(&inside).unwrap();
+    assert!(client
+        .add_backup(
+            Some("acc1".into()),
+            inside.to_string_lossy().into_owned(),
+            None,
+            false,
+        )
+        .await
+        .is_err());
+
+    let added = client
+        .add_backup(
+            Some("acc1".into()),
+            docs.to_string_lossy().into_owned(),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    assert!(added.remote_path.starts_with("/Backups/"));
+    assert!(added.remote_path.ends_with("/Documents"));
+
+    client.run_backups_now(Some("acc1".into())).await.unwrap();
+
+    // Originals stay completely untouched on local disk.
+    assert_eq!(std::fs::read(docs.join("a.txt")).unwrap(), b"hello v1");
+    assert_eq!(std::fs::read(docs.join("sub/b.txt")).unwrap(), b"nested backup");
+
+    let backups_root = srv.get_file_by_name(&srv.root_id(), "Backups").unwrap();
+    let host_dir = srv
+        .get_file_by_name(&backups_root.id, &drivevfs_core::sys::current_hostname())
+        .unwrap();
+    let docs_remote = srv.get_file_by_name(&host_dir.id, "Documents").unwrap();
+    assert_eq!(
+        srv.get_file_by_name(&docs_remote.id, "a.txt").unwrap().content,
+        b"hello v1"
+    );
+    let sub_remote = srv.get_file_by_name(&docs_remote.id, "sub").unwrap();
+    assert_eq!(
+        srv.get_file_by_name(&sub_remote.id, "b.txt").unwrap().content,
+        b"nested backup"
+    );
+
+    // Modify a.txt and add c.txt, then back up again.
+    std::fs::write(docs.join("a.txt"), b"hello v2 updated").unwrap();
+    std::fs::write(docs.join("c.txt"), b"brand new").unwrap();
+    client.run_backups_now(Some("acc1".into())).await.unwrap();
+    assert_eq!(
+        srv.get_file_by_name(&docs_remote.id, "a.txt").unwrap().content,
+        b"hello v2 updated"
+    );
+    assert_eq!(
+        srv.get_file_by_name(&docs_remote.id, "c.txt").unwrap().content,
+        b"brand new"
+    );
+
+    // Removing the backup updates config.toml and leaves cloud files intact.
+    client
+        .remove_backup(Some("acc1".into()), added.id.clone())
+        .await
+        .unwrap();
+    let saved = Config::load(&cfg_path).unwrap();
+    assert!(saved.accounts[0].backup_folders.is_empty());
+    assert!(srv.get_file_by_name(&docs_remote.id, "a.txt").is_some());
 
     cancel.cancel();
     task.await.unwrap();

@@ -25,6 +25,20 @@ fn parses_cli_subcommands() {
     ])
     .unwrap();
     assert!(format!("{:?}", cli2.command).contains("KeepBoth"));
+
+    let b_add = Cli::try_parse_from([
+        "drivevfs",
+        "backup",
+        "add",
+        "/tmp/docs",
+        "--remote-path",
+        "/Backups/box/Docs",
+        "--mirror-deletions",
+    ])
+    .unwrap();
+    assert!(format!("{:?}", b_add.command).contains("mirror_deletions: true"));
+    assert!(Cli::try_parse_from(["drivevfs", "backup", "list"]).is_ok());
+    assert!(Cli::try_parse_from(["drivevfs", "backup", "run"]).is_ok());
 }
 
 #[tokio::test]
@@ -70,6 +84,7 @@ async fn cli_commands_drive_live_daemon() {
             read_only: false,
             use_file_keyring: false,
             confirm_deletions: true,
+            backup_folders: Vec::new(),
         }],
     };
     cfg.save(&cfg_path).unwrap();
