@@ -42,7 +42,7 @@ async fn multi_account_daemon_serves_all_ipc_operations() {
         data_dir: dir.path().join("data"),
         ipc_socket_path: sock.clone(),
         chunk_size_bytes: 1024,
-        upload_chunk_bytes: 1024,
+        upload_chunk_bytes: 256 * 1024,
         poll_interval_secs: 60,
         cache_high_watermark_bytes: 1024 * 100,
         cache_low_watermark_bytes: 1024 * 50,

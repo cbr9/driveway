@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -17,6 +18,7 @@ use drivevfs_core::error::{CoreError, CoreResult};
 use drivevfs_core::model::OAuthTokens;
 
 pub const GOOGLE_DRIVE_SCOPE: &str = "https://www.googleapis.com/auth/drive";
+pub const DEFAULT_OAUTH_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Clone)]
 pub struct PkceChallenge {
@@ -80,6 +82,34 @@ pub async fn run_pkce_loopback_login(
     creds: &dyn CredentialStore,
     open_browser: bool,
 ) -> CoreResult<OAuthTokens> {
+    run_pkce_loopback_login_with_options(
+        http,
+        oauth_base_url,
+        auth_url_base,
+        client_id,
+        client_secret,
+        account_id,
+        creds,
+        open_browser,
+        DEFAULT_OAUTH_TIMEOUT,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_pkce_loopback_login_with_options(
+    http: &reqwest::Client,
+    oauth_base_url: &str,
+    auth_url_base: Option<&str>,
+    client_id: &str,
+    client_secret: Option<&str>,
+    account_id: &str,
+    creds: &dyn CredentialStore,
+    open_browser: bool,
+    timeout: Duration,
+    auth_url_tx: Option<tokio::sync::oneshot::Sender<String>>,
+) -> CoreResult<OAuthTokens> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
     let redirect_uri = format!("http://127.0.0.1:{port}");
@@ -90,53 +120,82 @@ pub async fn run_pkce_loopback_login(
         &redirect_uri,
     )?;
 
+    if let Some(tx) = auth_url_tx {
+        let _ = tx.send(auth_url.clone());
+    }
     eprintln!("Open this URL to authorize drivevfs:\n\n  {auth_url}\n");
     if open_browser {
         let _ = std::process::Command::new("xdg-open").arg(&auth_url).spawn();
     }
 
-    let (mut stream, _) = listener.accept().await?;
-    let mut buf = [0u8; 4096];
-    let n = stream.read(&mut buf).await?;
-    let req_line = std::str::from_utf8(&buf[..n])
-        .unwrap_or("")
-        .lines()
-        .next()
-        .unwrap_or("");
-    let path_and_query = req_line.split_whitespace().nth(1).unwrap_or("/");
-    let callback_url = Url::parse(&format!("http://127.0.0.1{path_and_query}"))
-        .map_err(|e| CoreError::AuthRequired(format!("invalid oauth callback: {e}")))?;
-
-    let mut code = None;
-    let mut state = None;
-    let mut err_param = None;
-    for (k, v) in callback_url.query_pairs() {
-        match k.as_ref() {
-            "code" => code = Some(v.into_owned()),
-            "state" => state = Some(v.into_owned()),
-            "error" => err_param = Some(v.into_owned()),
-            _ => {}
-        }
-    }
-
     let html_ok = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<html><body><h2>Authorization complete</h2><p>You can close this tab and return to drivevfs.</p></body></html>";
     let html_err = "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<html><body><h2>Authorization failed</h2></body></html>";
+    let http_not_found = "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
 
-    if let Some(e) = err_param {
-        let _ = stream.write_all(html_err.as_bytes()).await;
-        return Err(CoreError::AuthRequired(format!("oauth error: {e}")));
-    }
-    if state.as_deref() != Some(pkce.state.as_str()) {
-        let _ = stream.write_all(html_err.as_bytes()).await;
-        return Err(CoreError::AuthRequired("oauth state mismatch".into()));
-    }
-    let Some(code) = code else {
-        let _ = stream.write_all(html_err.as_bytes()).await;
-        return Err(CoreError::AuthRequired("missing authorization code".into()));
-    };
+    let code = tokio::time::timeout(timeout, async {
+        loop {
+            let (mut stream, _) = listener.accept().await?;
+            let mut buf = [0u8; 4096];
+            let n = match stream.read(&mut buf).await {
+                Ok(0) => continue,
+                Ok(n) => n,
+                Err(_) => continue,
+            };
+            let req_line = std::str::from_utf8(&buf[..n])
+                .unwrap_or("")
+                .lines()
+                .next()
+                .unwrap_or("");
+            let path_and_query = req_line.split_whitespace().nth(1).unwrap_or("/");
+            let Ok(callback_url) = Url::parse(&format!("http://127.0.0.1{path_and_query}")) else {
+                let _ = stream.write_all(http_not_found.as_bytes()).await;
+                continue;
+            };
+            if callback_url.path() == "/favicon.ico" {
+                let _ = stream.write_all(http_not_found.as_bytes()).await;
+                continue;
+            }
 
-    let _ = stream.write_all(html_ok.as_bytes()).await;
-    let _ = stream.flush().await;
+            let mut code = None;
+            let mut state = None;
+            let mut err_param = None;
+            for (k, v) in callback_url.query_pairs() {
+                match k.as_ref() {
+                    "code" => code = Some(v.into_owned()),
+                    "state" => state = Some(v.into_owned()),
+                    "error" => err_param = Some(v.into_owned()),
+                    _ => {}
+                }
+            }
+
+            if code.is_none() && err_param.is_none() {
+                let _ = stream.write_all(http_not_found.as_bytes()).await;
+                continue;
+            }
+
+            if let Some(e) = err_param {
+                let _ = stream.write_all(html_err.as_bytes()).await;
+                let _ = stream.flush().await;
+                return Err(CoreError::AuthRequired(format!("oauth error: {e}")));
+            }
+            if state.as_deref() != Some(pkce.state.as_str()) {
+                let _ = stream.write_all(html_err.as_bytes()).await;
+                let _ = stream.flush().await;
+                return Err(CoreError::AuthRequired("oauth state mismatch".into()));
+            }
+            let Some(code) = code else {
+                let _ = stream.write_all(html_err.as_bytes()).await;
+                let _ = stream.flush().await;
+                return Err(CoreError::AuthRequired("missing authorization code".into()));
+            };
+
+            let _ = stream.write_all(html_ok.as_bytes()).await;
+            let _ = stream.flush().await;
+            return Ok(code);
+        }
+    })
+    .await
+    .map_err(|_| CoreError::AuthRequired("oauth login timed out waiting for callback".into()))??;
 
     let token_url = format!("{}/oauth2/token", oauth_base_url.trim_end_matches('/'));
     let token_url_google = format!("{}/token", oauth_base_url.trim_end_matches('/'));

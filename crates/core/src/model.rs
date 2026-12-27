@@ -145,6 +145,8 @@ pub struct ResumableUploadInit {
     pub name: String,
     pub mime_type: String,
     pub total_size: u64,
+    #[serde(default)]
+    pub modified_time: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -240,6 +242,13 @@ pub struct ConflictRecord {
     pub staging_path: String,
     pub status: ConflictStatus,
     pub detected_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CacheInvalidation {
+    Inode(u64),
+    Entry { parent: u64, name: String },
+    Delete { parent: u64, child: u64, name: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

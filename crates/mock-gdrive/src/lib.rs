@@ -112,6 +112,7 @@ struct UploadSessionState {
     name: String,
     mime_type: String,
     total_size: Option<u64>,
+    modified_time: Option<DateTime<Utc>>,
     buf: Vec<u8>,
 }
 
@@ -140,6 +141,7 @@ struct MockInner {
     upload_chunks_seen: usize,
     next_refreshed_token: String,
     range_delay_ms: u64,
+    drives_page_size: Option<usize>,
 }
 
 impl MockInner {
@@ -262,6 +264,7 @@ impl MockGDriveServer {
             upload_chunks_seen: 0,
             next_refreshed_token: "refreshed-access-token".into(),
             range_delay_ms: 0,
+            drives_page_size: None,
         }));
 
         let app = Router::new()
@@ -323,6 +326,10 @@ impl MockGDriveServer {
 
     pub fn set_range_delay_ms(&self, ms: u64) {
         self.inner.lock().unwrap().range_delay_ms = ms;
+    }
+
+    pub fn set_drives_page_size(&self, size: usize) {
+        self.inner.lock().unwrap().drives_page_size = Some(size.max(1));
     }
 
     pub fn inject_status_on_next(
@@ -614,6 +621,7 @@ async fn handle_list_drives(
     method: Method,
     uri: Uri,
     headers: HeaderMap,
+    Query(q): Query<FilesQuery>,
 ) -> Response {
     let mut inner = state.lock().unwrap();
     inner.record_req(&method, &uri, &headers);
@@ -623,7 +631,20 @@ async fn handle_list_drives(
     if let Some(r) = inner.check_auth(&headers) {
         return r;
     }
-    Json(json!({ "drives": inner.drives })).into_response()
+    let offset: usize = q
+        .page_token
+        .as_deref()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let page_size = inner.drives_page_size.or(q.page_size).unwrap_or(100).max(1);
+    let total = inner.drives.len();
+    let end = (offset + page_size).min(total);
+    let page: Vec<MockDrive> = inner.drives[offset.min(total)..end].to_vec();
+    let mut resp = json!({ "drives": page });
+    if end < total {
+        resp["nextPageToken"] = json!(end.to_string());
+    }
+    Json(resp).into_response()
 }
 
 async fn handle_start_page_token(
@@ -913,6 +934,8 @@ struct PatchFileQuery {
 struct PatchFileBody {
     name: Option<String>,
     trashed: Option<bool>,
+    #[serde(rename = "modifiedTime")]
+    modified_time: Option<String>,
 }
 
 async fn handle_patch_file(
@@ -960,7 +983,12 @@ async fn handle_patch_file(
             }
         }
         f.revision += 1;
-        f.modified_time = Utc::now();
+        f.modified_time = body
+            .modified_time
+            .as_deref()
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|dt| dt.with_timezone(&Utc))
+            .unwrap_or_else(Utc::now);
         f.clone()
     };
     inner.record_change(id, snap.trashed, Some(snap.clone()));
@@ -973,6 +1001,8 @@ struct StartUploadBody {
     #[serde(rename = "mimeType")]
     mime_type: Option<String>,
     parents: Option<Vec<String>>,
+    #[serde(rename = "modifiedTime")]
+    modified_time: Option<String>,
 }
 
 async fn handle_start_upload_new(
@@ -1034,6 +1064,11 @@ fn start_upload_session(
                 .mime_type
                 .unwrap_or_else(|| "application/octet-stream".into()),
             total_size,
+            modified_time: body
+                .modified_time
+                .as_deref()
+                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+                .map(|dt| dt.with_timezone(&Utc)),
             buf: Vec::new(),
         },
     );
@@ -1146,7 +1181,7 @@ fn parse_content_range(s: &str) -> Option<(u64, u64, u64)> {
 
 fn commit_upload_session(inner: &mut MockInner, sid: &str) -> Response {
     let sess = inner.sessions.remove(sid).expect("session must exist");
-    let now = Utc::now();
+    let now = sess.modified_time.unwrap_or_else(Utc::now);
     let md5 = format!("{:x}", md5::compute(&sess.buf));
 
     let file = if let Some(target_id) = sess.target_id {

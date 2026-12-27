@@ -8,6 +8,7 @@ pub const DEFAULT_API_BASE_URL: &str = "https://www.googleapis.com";
 pub const DEFAULT_OAUTH_BASE_URL: &str = "https://oauth2.googleapis.com";
 pub const DEFAULT_OAUTH_AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 pub const DEFAULT_CHUNK_SIZE_BYTES: u64 = 512 * 1024;
+pub const UPLOAD_CHUNK_ALIGNMENT_BYTES: u64 = 256 * 1024;
 pub const DEFAULT_UPLOAD_CHUNK_BYTES: u64 = 1024 * 1024;
 pub const DEFAULT_CACHE_HIGH_WATERMARK_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 pub const DEFAULT_CACHE_LOW_WATERMARK_BYTES: u64 = 4 * 1024 * 1024 * 1024;
@@ -174,6 +175,11 @@ impl Config {
         if self.upload_chunk_bytes == 0 {
             return Err(CoreError::InvalidConfig("upload_chunk_bytes must be > 0".into()));
         }
+        if !self.upload_chunk_bytes.is_multiple_of(UPLOAD_CHUNK_ALIGNMENT_BYTES) {
+            return Err(CoreError::InvalidConfig(format!(
+                "upload_chunk_bytes must be a multiple of {UPLOAD_CHUNK_ALIGNMENT_BYTES} bytes (256 KiB)"
+            )));
+        }
         if self.cache_low_watermark_bytes > self.cache_high_watermark_bytes {
             return Err(CoreError::InvalidConfig(
                 "cache_low_watermark_bytes must be <= cache_high_watermark_bytes".into(),
@@ -242,6 +248,15 @@ mod tests {
         let cfg = Config {
             cache_high_watermark_bytes: 100,
             cache_low_watermark_bytes: 200,
+            ..Config::default()
+        };
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn rejects_unaligned_upload_chunk_size() {
+        let cfg = Config {
+            upload_chunk_bytes: 1024,
             ..Config::default()
         };
         assert!(cfg.validate().is_err());

@@ -8,7 +8,8 @@ use drivevfs_core::model::{
     ChangeEvent, NodeKind, OAuthTokens, ResumableUploadInit, UploadChunkResult,
 };
 use drivevfs_gdrive::{
-    build_http_client_for_url, GDriveClient, RetryPolicy, TokenManager,
+    build_http_client_for_url, run_pkce_loopback_login_with_options, GDriveClient, RetryPolicy,
+    TokenManager,
 };
 use drivevfs_mock_gdrive::MockGDriveServer;
 
@@ -97,6 +98,7 @@ async fn resumable_upload_recovers_after_mid_upload_drop() {
             name: "resumed.bin".into(),
             mime_type: "application/octet-stream".into(),
             total_size: payload.len() as u64,
+            modified_time: None,
         })
         .await
         .unwrap();
@@ -151,4 +153,158 @@ async fn retries_on_429_and_refreshes_on_401() {
 
     let updated = creds.load_tokens("acc1").await.unwrap().unwrap();
     assert_eq!(updated.access_token, "valid-after-refresh");
+}
+
+#[tokio::test]
+async fn paginates_shared_drives_and_preserves_modified_time() {
+    let srv = MockGDriveServer::start().await;
+    let root = srv.root_id();
+    for i in 1..=5 {
+        srv.seed_shared_drive(&format!("d-{i}"), &format!("Drive {i}"));
+    }
+    srv.set_drives_page_size(2);
+
+    let (client, _) = setup_client(&srv).await;
+    let drives = client.list_shared_drives().await.unwrap();
+    assert_eq!(drives.len(), 5);
+    assert_eq!(drives[4].name, "Drive 5");
+
+    let target_mtime = 1_700_000_000i64;
+    let payload = b"hello mtime!".to_vec();
+    let sess = client
+        .start_resumable_upload(&ResumableUploadInit {
+            remote_id: None,
+            parent_remote_id: root,
+            name: "dated.txt".into(),
+            mime_type: "text/plain".into(),
+            total_size: payload.len() as u64,
+            modified_time: Some(target_mtime),
+        })
+        .await
+        .unwrap();
+    let res = client
+        .upload_chunk(&sess, 0, payload.len() as u64, Bytes::from(payload))
+        .await
+        .unwrap();
+    let UploadChunkResult::Complete(node) = res else {
+        panic!("expected Complete");
+    };
+    assert_eq!(node.mtime, target_mtime);
+
+    let updated_mtime = 1_710_000_000i64;
+    let patched = client.update_mtime(&node.remote_id, updated_mtime).await.unwrap();
+    assert_eq!(patched.mtime, updated_mtime);
+}
+
+#[tokio::test]
+async fn upload_chunk_refreshes_expired_token_inline() {
+    let srv = MockGDriveServer::start().await;
+    let root = srv.root_id();
+    let (client, creds) = setup_client(&srv).await;
+
+    let payload = b"AAAABBBB".to_vec();
+    let sess = client
+        .start_resumable_upload(&ResumableUploadInit {
+            remote_id: None,
+            parent_remote_id: root,
+            name: "refresh-mid.bin".into(),
+            mime_type: "application/octet-stream".into(),
+            total_size: payload.len() as u64,
+            modified_time: None,
+        })
+        .await
+        .unwrap();
+
+    let r1 = client
+        .upload_chunk(&sess, 0, 8, Bytes::copy_from_slice(&payload[0..4]))
+        .await
+        .unwrap();
+    assert!(matches!(r1, UploadChunkResult::InProgress { next_offset: 4 }));
+
+    // Expire bearer before chunk 2; upload_chunk must refresh inline and complete.
+    srv.set_required_bearer(Some("fresh-chunk-token"));
+    srv.set_refreshed_token("fresh-chunk-token");
+    let r2 = client
+        .upload_chunk(&sess, 4, 8, Bytes::copy_from_slice(&payload[4..8]))
+        .await
+        .unwrap();
+    assert!(matches!(r2, UploadChunkResult::Complete(_)));
+    let stored = creds.load_tokens("acc1").await.unwrap().unwrap();
+    assert_eq!(stored.access_token, "fresh-chunk-token");
+}
+
+#[tokio::test]
+async fn oauth_loopback_ignores_favicon_and_preconnect() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    let srv = MockGDriveServer::start().await;
+    let http = build_http_client_for_url(&srv.base_url()).unwrap();
+    let creds = Arc::new(MemoryCredentialStore::new());
+    let (url_tx, url_rx) = tokio::sync::oneshot::channel();
+
+    let base = srv.base_url();
+    let creds_clone = creds.clone();
+    let login_task = tokio::spawn(async move {
+        run_pkce_loopback_login_with_options(
+            &http,
+            &base,
+            Some(&format!("{base}/auth")),
+            "cid",
+            None,
+            "oauth-acc",
+            creds_clone.as_ref(),
+            false,
+            std::time::Duration::from_secs(5),
+            Some(url_tx),
+        )
+        .await
+    });
+
+    let auth_url_str = url_rx.await.unwrap();
+    let auth_url = url::Url::parse(&auth_url_str).unwrap();
+    let mut redirect = None;
+    let mut state = None;
+    for (k, v) in auth_url.query_pairs() {
+        match k.as_ref() {
+            "redirect_uri" => redirect = Some(v.into_owned()),
+            "state" => state = Some(v.into_owned()),
+            _ => {}
+        }
+    }
+    let redirect_url = url::Url::parse(&redirect.unwrap()).unwrap();
+    let addr = format!("127.0.0.1:{}", redirect_url.port().unwrap());
+
+    // 1. Empty speculative preconnect
+    {
+        let stream = TcpStream::connect(&addr).await.unwrap();
+        drop(stream);
+    }
+    // 2. Browser /favicon.ico request
+    {
+        let mut stream = TcpStream::connect(&addr).await.unwrap();
+        stream
+            .write_all(b"GET /favicon.ico HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+        let mut buf = [0u8; 256];
+        let n = stream.read(&mut buf).await.unwrap();
+        assert!(String::from_utf8_lossy(&buf[..n]).contains("404"));
+    }
+    // 3. Real OAuth callback
+    {
+        let mut stream = TcpStream::connect(&addr).await.unwrap();
+        let req = format!(
+            "GET /?code=abc123&state={} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+            state.unwrap()
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = [0u8; 512];
+        let n = stream.read(&mut buf).await.unwrap();
+        assert!(String::from_utf8_lossy(&buf[..n]).contains("200 OK"));
+    }
+
+    let tokens = login_task.await.unwrap().unwrap();
+    assert_eq!(tokens.access_token, "refreshed-access-token");
+    assert!(creds.load_tokens("oauth-acc").await.unwrap().is_some());
 }

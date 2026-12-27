@@ -216,18 +216,33 @@ impl GDriveClient {
 
     pub async fn list_shared_drives(&self) -> CoreResult<Vec<SharedDrive>> {
         let url = self.url("/drive/v3/drives");
-        let resp = self
-            .send_authed(|http, tok| {
-                http.get(&url)
-                    .header(AUTHORIZATION, format!("Bearer {tok}"))
-                    .query(&[("pageSize", "100")])
-            })
-            .await?;
-        let parsed: DrivesResponse = resp
-            .json()
-            .await
-            .map_err(|e| CoreError::Api(format!("drives decode: {e}")))?;
-        Ok(parsed.drives.into_iter().map(Into::into).collect())
+        let mut all = Vec::new();
+        let mut page_token: Option<String> = None;
+        loop {
+            let tok_owned = page_token.clone();
+            let resp = self
+                .send_authed(|http, tok| {
+                    let mut req = http
+                        .get(&url)
+                        .header(AUTHORIZATION, format!("Bearer {tok}"))
+                        .query(&[("pageSize", "100")]);
+                    if let Some(ref pt) = tok_owned {
+                        req = req.query(&[("pageToken", pt.as_str())]);
+                    }
+                    req
+                })
+                .await?;
+            let parsed: DrivesResponse = resp
+                .json()
+                .await
+                .map_err(|e| CoreError::Api(format!("drives decode: {e}")))?;
+            all.extend(parsed.drives.into_iter().map(Into::into));
+            page_token = parsed.next_page_token;
+            if page_token.is_none() {
+                break;
+            }
+        }
+        Ok(all)
     }
 
     pub async fn fetch_start_page_token(&self) -> CoreResult<String> {
@@ -257,6 +272,7 @@ impl GDriveClient {
                     .header(AUTHORIZATION, format!("Bearer {tok}"))
                     .query(&[
                         ("pageSize", "1000"),
+                        ("corpora", "allDrives"),
                         ("supportsAllDrives", "true"),
                         ("includeItemsFromAllDrives", "true"),
                         ("q", "trashed = false"),
@@ -288,6 +304,7 @@ impl GDriveClient {
                     .query(&[
                         ("pageToken", page_token),
                         ("pageSize", "1000"),
+                        ("corpora", "allDrives"),
                         ("supportsAllDrives", "true"),
                         ("includeItemsFromAllDrives", "true"),
                         ("fields", fields.as_str()),
@@ -383,23 +400,24 @@ impl GDriveClient {
     }
 
     pub async fn start_resumable_upload(&self, init: &ResumableUploadInit) -> CoreResult<UploadSession> {
-        let (method, url, body) = if let Some(ref remote_id) = init.remote_id {
+        let mut body_map = serde_json::Map::new();
+        body_map.insert("name".into(), json!(init.name));
+        if let Some(epoch) = init.modified_time {
+            if let Some(dt) = chrono::DateTime::from_timestamp(epoch, 0) {
+                body_map.insert("modifiedTime".into(), json!(dt.to_rfc3339()));
+            }
+        }
+        let (method, url) = if let Some(ref remote_id) = init.remote_id {
             (
                 Method::PATCH,
                 self.url(&format!("/upload/drive/v3/files/{remote_id}")),
-                json!({ "name": init.name }),
             )
         } else {
-            (
-                Method::POST,
-                self.url("/upload/drive/v3/files"),
-                json!({
-                    "name": init.name,
-                    "mimeType": init.mime_type,
-                    "parents": [init.parent_remote_id]
-                }),
-            )
+            body_map.insert("mimeType".into(), json!(init.mime_type));
+            body_map.insert("parents".into(), json!([init.parent_remote_id]));
+            (Method::POST, self.url("/upload/drive/v3/files"))
         };
+        let body = serde_json::Value::Object(body_map);
 
         let resp = self
             .send_authed(|http, tok| {
@@ -444,12 +462,28 @@ impl GDriveClient {
             .header(CONTENT_TYPE, "application/octet-stream")
             .header(CONTENT_LENGTH, chunk_len.to_string())
             .header(CONTENT_RANGE, &content_range)
-            .body(chunk)
+            .body(chunk.clone())
             .send()
             .await
             .map_err(map_reqwest_err)?;
 
-        let resp = check_status_or_return(resp).await?;
+        let resp = if resp.status() == StatusCode::UNAUTHORIZED {
+            let refreshed = self.tokens.force_refresh(&token).await?;
+            let retry_resp = self
+                .http
+                .put(&session.upload_uri)
+                .header(AUTHORIZATION, format!("Bearer {refreshed}"))
+                .header(CONTENT_TYPE, "application/octet-stream")
+                .header(CONTENT_LENGTH, chunk_len.to_string())
+                .header(CONTENT_RANGE, &content_range)
+                .body(chunk)
+                .send()
+                .await
+                .map_err(map_reqwest_err)?;
+            check_status_or_return(retry_resp).await?
+        } else {
+            check_status_or_return(resp).await?
+        };
         if resp.status() == StatusCode::PERMANENT_REDIRECT {
             return Ok(UploadChunkResult::InProgress {
                 next_offset: parse_range_header_end(&resp),
@@ -525,6 +559,29 @@ impl GDriveClient {
             .json()
             .await
             .map_err(|e| CoreError::Api(format!("rename_or_move decode: {e}")))?;
+        Ok(file.into())
+    }
+
+    pub async fn update_mtime(&self, remote_id: &str, mtime_epoch: i64) -> CoreResult<RemoteNode> {
+        let url = self.url(&format!("/drive/v3/files/{remote_id}"));
+        let dt = chrono::DateTime::from_timestamp(mtime_epoch, 0)
+            .ok_or_else(|| CoreError::InvalidConfig(format!("invalid mtime epoch: {mtime_epoch}")))?;
+        let body = json!({ "modifiedTime": dt.to_rfc3339() });
+        let resp = self
+            .send_authed(|http, tok| {
+                http.patch(&url)
+                    .header(AUTHORIZATION, format!("Bearer {tok}"))
+                    .query(&[
+                        ("supportsAllDrives", "true"),
+                        ("fields", DRIVE_FILE_FIELDS),
+                    ])
+                    .json(&body)
+            })
+            .await?;
+        let file: DriveFile = resp
+            .json()
+            .await
+            .map_err(|e| CoreError::Api(format!("update_mtime decode: {e}")))?;
         Ok(file.into())
     }
 

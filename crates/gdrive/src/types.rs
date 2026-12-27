@@ -31,6 +31,8 @@ pub struct StorageQuota {
 pub struct DrivesResponse {
     #[serde(default)]
     pub drives: Vec<DriveItem>,
+    #[serde(rename = "nextPageToken")]
+    pub next_page_token: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

@@ -352,6 +352,7 @@ impl SyncEngine {
                     name: node.name.clone(),
                     mime_type: node.mime_type.clone(),
                     total_size,
+                    modified_time: Some(node.mtime),
                 };
                 self.execute_resumable_upload(job, node.generation, &init, staging)
                     .await?;
@@ -412,6 +413,7 @@ impl SyncEngine {
                     name: node.name.clone(),
                     mime_type: node.mime_type.clone(),
                     total_size,
+                    modified_time: Some(node.mtime),
                 };
                 self.execute_resumable_upload(job, node.generation, &init, staging)
                     .await?;
