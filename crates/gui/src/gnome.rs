@@ -1,6 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use adw::prelude::*;
@@ -10,7 +11,8 @@ use drivevfs_core::config::{
 };
 use drivevfs_core::credentials::{CredentialStore, FileCredentialStore};
 use drivevfs_core::model::{
-    ConflictResolution, LocalState, NodeKind, TransferDirection, TransferState,
+    ConflictResolution, LocalState, NodeKind, PendingDeletionAction, TransferDirection,
+    TransferState,
 };
 use drivevfs_gdrive::{
     build_http_client_for_url, run_pkce_loopback_login_with_options, KeyringCredentialStore,
@@ -85,6 +87,7 @@ struct Widgets {
     sidebar_list: gtk::ListBox,
     activity_badge: gtk::Label,
     conflicts_badge: gtk::Label,
+    deletions_badge: gtk::Label,
     quota_bar: gtk::ProgressBar,
     quota_label: gtk::Label,
     open_folder_btn: gtk::Button,
@@ -106,10 +109,15 @@ struct Widgets {
     // Conflicts page
     conflicts_inner_stack: gtk::Stack,
     conflicts_box: gtk::Box,
+    // Deletions page
+    deletions_inner_stack: gtk::Stack,
+    deletions_box: gtk::Box,
     // Settings page
     theme_row: adw::ComboRow,
     account_email_row: adw::ActionRow,
     account_mount_row: adw::ActionRow,
+    mount_open_btn: gtk::Button,
+    mount_move_btn: gtk::Button,
     account_status_row: adw::ActionRow,
     account_quota_row: adw::ActionRow,
     cache_total_row: adw::ActionRow,
@@ -145,6 +153,7 @@ pub fn run(
     socket_path: PathBuf,
     config_path: PathBuf,
     tray_rx: Option<async_channel::Receiver<TrayCommand>>,
+    tray_active: Arc<AtomicBool>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let rt = Arc::new(tokio::runtime::Runtime::new()?);
     let app = adw::Application::builder().application_id(APP_ID).build();
@@ -175,9 +184,14 @@ pub fn run(
             },
         );
         if let Some(rx) = tray_rx_slot.borrow_mut().take() {
-            window.connect_close_request(|w| {
-                w.set_visible(false);
-                glib::Propagation::Stop
+            let tray_flag = tray_active.clone();
+            window.connect_close_request(move |w| {
+                if tray_flag.load(Ordering::Relaxed) {
+                    w.set_visible(false);
+                    glib::Propagation::Stop
+                } else {
+                    glib::Propagation::Proceed
+                }
             });
             let win_handle = window.clone();
             let app_handle = app.clone();
@@ -256,6 +270,9 @@ pub fn capture_screenshots(
             .set_transition_type(gtk::StackTransitionType::None);
         ctrl.widgets
             .conflicts_inner_stack
+            .set_transition_type(gtk::StackTransitionType::None);
+        ctrl.widgets
+            .deletions_inner_stack
             .set_transition_type(gtk::StackTransitionType::None);
 
         let app_handle = app.clone();
@@ -373,6 +390,7 @@ fn build_ui(
 
     let activity_badge = make_badge("pill-cached");
     let conflicts_badge = make_badge("pill-conflict");
+    let deletions_badge = make_badge("pill-dirty");
     sidebar_list.append(&make_nav_row("folder-symbolic", "Files", None));
     sidebar_list.append(&make_nav_row(
         "network-transmit-receive-symbolic",
@@ -383,6 +401,11 @@ fn build_ui(
         "dialog-warning-symbolic",
         "Conflicts",
         Some(&conflicts_badge),
+    ));
+    sidebar_list.append(&make_nav_row(
+        "user-trash-symbolic",
+        "Deletions",
+        Some(&deletions_badge),
     ));
     sidebar_list.append(&make_nav_row("emblem-system-symbolic", "Settings", None));
 
@@ -444,9 +467,15 @@ fn build_ui(
         .tooltip_text("Search Files")
         .build();
 
+    let sidebar_toggle_btn = gtk::Button::builder()
+        .icon_name("sidebar-show-symbolic")
+        .tooltip_text("Show Sidebar")
+        .visible(false)
+        .build();
     let content_header = adw::HeaderBar::builder()
         .title_widget(&content_title)
         .build();
+    content_header.pack_start(&sidebar_toggle_btn);
     content_header.pack_end(&search_toggle);
     content_header.pack_end(&sync_btn);
     content_header.pack_end(&pause_btn);
@@ -607,6 +636,36 @@ fn build_ui(
     conflicts_inner_stack.add_named(&conflicts_scroll, Some("list"));
     conflicts_inner_stack.set_visible_child_name("empty");
 
+    // --- Deletions Page ---
+    let deletions_box = gtk::Box::builder()
+        .orientation(gtk::Orientation::Vertical)
+        .spacing(18)
+        .build();
+    let deletions_clamp = adw::Clamp::builder()
+        .maximum_size(860)
+        .margin_start(16)
+        .margin_end(16)
+        .margin_top(18)
+        .margin_bottom(24)
+        .child(&deletions_box)
+        .build();
+    let deletions_scroll = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .vexpand(true)
+        .child(&deletions_clamp)
+        .build();
+    let deletions_status = adw::StatusPage::builder()
+        .icon_name("emblem-ok-symbolic")
+        .title("No Pending Deletions")
+        .description(
+            "Deleted synced files ask for confirmation here before removing them from Google Drive.",
+        )
+        .build();
+    let deletions_inner_stack = gtk::Stack::new();
+    deletions_inner_stack.add_named(&deletions_status, Some("empty"));
+    deletions_inner_stack.add_named(&deletions_scroll, Some("list"));
+    deletions_inner_stack.set_visible_child_name("empty");
+
     // --- Settings Page ---
     let settings_page = adw::PreferencesPage::new();
 
@@ -616,7 +675,7 @@ fn build_ui(
     let theme_model = gtk::StringList::new(&["System", "Light", "Dark"]);
     let theme_row = adw::ComboRow::builder()
         .title("Color Scheme")
-        .subtitle("Follow GNOME style automatically or choose a fixed theme")
+        .subtitle("Follow desktop color scheme automatically or choose a fixed theme")
         .model(&theme_model)
         .selected(0)
         .build();
@@ -628,11 +687,25 @@ fn build_ui(
         .build();
     let account_email_row = plain_action_row("Email", "—");
     let account_mount_row = plain_action_row("Mount Point", "—");
+    let mount_btn_box = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(6)
+        .valign(gtk::Align::Center)
+        .build();
+    let mount_move_btn = gtk::Button::builder()
+        .label("Move…")
+        .tooltip_text("Relocate Google Drive folder")
+        .valign(gtk::Align::Center)
+        .sensitive(false)
+        .build();
     let mount_open_btn = gtk::Button::builder()
         .label("Open")
         .valign(gtk::Align::Center)
+        .sensitive(false)
         .build();
-    account_mount_row.add_suffix(&mount_open_btn);
+    mount_btn_box.append(&mount_move_btn);
+    mount_btn_box.append(&mount_open_btn);
+    account_mount_row.add_suffix(&mount_btn_box);
     let account_status_row = plain_action_row("Sync Status", "Offline");
     let account_quota_row = plain_action_row("Google Drive Storage", "—");
     let add_account_row = adw::ActionRow::builder()
@@ -732,6 +805,7 @@ fn build_ui(
     stack.add_named(&files_page, Some(Tab::Files.stack_name()));
     stack.add_named(&activity_inner_stack, Some(Tab::Activity.stack_name()));
     stack.add_named(&conflicts_inner_stack, Some(Tab::Conflicts.stack_name()));
+    stack.add_named(&deletions_inner_stack, Some(Tab::Deletions.stack_name()));
     stack.add_named(&settings_page, Some(Tab::Settings.stack_name()));
 
     let content_toolbar = adw::ToolbarView::new();
@@ -750,6 +824,19 @@ fn build_ui(
         .max_sidebar_width(300.0)
         .build();
 
+    {
+        let sv = split_view.clone();
+        sidebar_toggle_btn.connect_clicked(move |_| {
+            sv.set_show_content(false);
+        });
+    }
+    {
+        let stb = sidebar_toggle_btn.clone();
+        split_view.connect_collapsed_notify(move |sv| {
+            stb.set_visible(sv.is_collapsed());
+        });
+    }
+
     let toast_overlay = adw::ToastOverlay::new();
     toast_overlay.set_child(Some(&split_view));
 
@@ -760,6 +847,12 @@ fn build_ui(
         .default_height(700)
         .content(&toast_overlay)
         .build();
+
+    if let Ok(cond) = adw::BreakpointCondition::parse("max-width: 680sp") {
+        let bp = adw::Breakpoint::new(cond);
+        bp.add_setter(&split_view, "collapsed", Some(&true.to_value()));
+        window.add_breakpoint(bp);
+    }
 
     if let Some(first_row) = sidebar_list.row_at_index(0) {
         sidebar_list.select_row(Some(&first_row));
@@ -781,6 +874,7 @@ fn build_ui(
             sidebar_list,
             activity_badge,
             conflicts_badge,
+            deletions_badge,
             quota_bar,
             quota_label,
             open_folder_btn,
@@ -799,9 +893,13 @@ fn build_ui(
             activity_box,
             conflicts_inner_stack,
             conflicts_box,
+            deletions_inner_stack,
+            deletions_box,
             theme_row,
             account_email_row,
             account_mount_row,
+            mount_open_btn,
+            mount_move_btn,
             account_status_row,
             account_quota_row,
             cache_total_row,
@@ -823,12 +921,16 @@ fn build_ui(
     // --- Wire signals ---
     {
         let c = ctrl.clone();
+        let sv = split_view.clone();
         ctrl.widgets.sidebar_list.connect_row_selected(move |_, row| {
             if c.suppress.get() {
                 return;
             }
             if let Some(r) = row {
                 handle_message(&c, Message::SwitchTab(Tab::from_index(r.index())));
+                if sv.is_collapsed() {
+                    sv.set_show_content(true);
+                }
             }
         });
     }
@@ -853,8 +955,14 @@ fn build_ui(
     }
     {
         let c = ctrl.clone();
-        mount_open_btn.connect_clicked(move |_| {
+        ctrl.widgets.mount_open_btn.connect_clicked(move |_| {
             handle_message(&c, Message::OpenMountFolder);
+        });
+    }
+    {
+        let c = ctrl.clone();
+        ctrl.widgets.mount_move_btn.connect_clicked(move |_| {
+            handle_message(&c, Message::MoveMountFolder);
         });
     }
     {
@@ -1121,9 +1229,13 @@ fn refresh_all(ctrl: &Controller) {
     spawn_ipc(ctrl, move |c| async move {
         Message::TransfersLoaded(c.transfers(a_tr).await.map_err(|e| e.to_string()))
     });
-    let a_cf = acc;
+    let a_cf = acc.clone();
     spawn_ipc(ctrl, move |c| async move {
         Message::ConflictsLoaded(c.conflicts(a_cf).await.map_err(|e| e.to_string()))
+    });
+    let a_del = acc;
+    spawn_ipc(ctrl, move |c| async move {
+        Message::DeletionsLoaded(c.pending_deletions(a_del).await.map_err(|e| e.to_string()))
     });
     spawn_ipc(ctrl, |c| async move {
         Message::CacheStatsLoaded(c.cache_stats(None).await.map_err(|e| e.to_string()))
@@ -1169,12 +1281,24 @@ fn handle_message(ctrl: &Rc<Controller>, msg: Message) {
                         .send_notification(Some(&format!("conflict-{}", rec.id)), &notif);
                 }
             }
-            IpcEvent::AccountsChanged | IpcEvent::ConflictResolved { .. } => refresh_all(ctrl),
+            IpcEvent::DeletionPending(rec) => {
+                if ctrl.send_notifications {
+                    let notif = gtk::gio::Notification::new("Confirm Google Drive Deletion");
+                    notif.set_body(Some(&format!(
+                        "{} — open Deletions to delete from Drive or restore",
+                        rec.local_path
+                    )));
+                    ctrl.app
+                        .send_notification(Some(&format!("deletion-{}", rec.id)), &notif);
+                }
+                refresh_dir(ctrl);
+            }
+            IpcEvent::AccountsChanged
+            | IpcEvent::ConflictResolved { .. }
+            | IpcEvent::DeletionResolved { .. } => refresh_all(ctrl),
             IpcEvent::StatusChanged { .. }
             | IpcEvent::TransferUpdated(_)
-            | IpcEvent::TransferRemoved { .. }
-            | IpcEvent::DeletionPending(_)
-            | IpcEvent::DeletionResolved { .. } => {}
+            | IpcEvent::TransferRemoved { .. } => {}
         },
         Message::PinToggle {
             path,
@@ -1205,6 +1329,89 @@ fn handle_message(ctrl: &Rc<Controller>, msg: Message) {
                     .resolve_conflict(acc, conflict_id, resolution)
                     .await
                     .map(|_| format!("Resolved conflict #{conflict_id}"))
+                    .map_err(|e| e.to_string());
+                Message::ActionDone(res)
+            });
+        }
+        Message::ResolveDeletion {
+            deletion_id,
+            action,
+        } => {
+            let acc = ctrl.state.borrow().selected_account.clone();
+            let done_msg = match action {
+                PendingDeletionAction::ConfirmDelete => format!("Deleted item #{deletion_id} from Drive"),
+                PendingDeletionAction::Restore => format!("Restored item #{deletion_id}"),
+            };
+            spawn_ipc(ctrl, move |c| async move {
+                let res = c
+                    .resolve_deletion(acc, deletion_id, action)
+                    .await
+                    .map(|_| done_msg)
+                    .map_err(|e| e.to_string());
+                Message::ActionDone(res)
+            });
+        }
+        Message::ResolveAllDeletions(action) => {
+            let (acc, ids): (Option<String>, Vec<i64>) = {
+                let st = ctrl.state.borrow();
+                (
+                    st.selected_account.clone(),
+                    st.pending_deletions.iter().map(|d| d.id).collect(),
+                )
+            };
+            if !ids.is_empty() {
+                let count = ids.len();
+                spawn_ipc(ctrl, move |c| async move {
+                    for id in ids {
+                        if let Err(e) = c.resolve_deletion(acc.clone(), id, action).await {
+                            return Message::ActionDone(Err(e.to_string()));
+                        }
+                    }
+                    let done_msg = match action {
+                        PendingDeletionAction::ConfirmDelete => {
+                            format!("Deleted {count} item(s) from Google Drive")
+                        }
+                        PendingDeletionAction::Restore => format!("Restored {count} item(s)"),
+                    };
+                    Message::ActionDone(Ok(done_msg))
+                });
+            }
+        }
+        Message::MoveMountFolder => {
+            let dialog = gtk::FileDialog::builder()
+                .title("Choose New Google Drive Folder")
+                .modal(true)
+                .build();
+            if let Some(parent) = ctrl
+                .state
+                .borrow()
+                .active_account_status()
+                .and_then(|a| PathBuf::from(&a.mount_point).parent().map(PathBuf::from))
+                .filter(|p| p.exists())
+            {
+                dialog.set_initial_folder(Some(&gtk::gio::File::for_path(parent)));
+            }
+            let c = ctrl.clone();
+            dialog.select_folder(
+                Some(&ctrl.window),
+                gtk::gio::Cancellable::NONE,
+                move |res| {
+                    if let Ok(file) = res {
+                        if let Some(path) = file.path() {
+                            handle_message(&c, Message::MoveMountConfirmed(path));
+                        }
+                    }
+                },
+            );
+        }
+        Message::MoveMountConfirmed(new_path) => {
+            let acc = ctrl.state.borrow().selected_account.clone();
+            let path_str = new_path.to_string_lossy().into_owned();
+            spawn_ipc(ctrl, move |c| async move {
+                let res = c
+                    .move_mount(acc, path_str.clone())
+                    .await
+                    .map(|_| format!("Moved Google Drive folder to {path_str}"))
                     .map_err(|e| e.to_string());
                 Message::ActionDone(res)
             });
@@ -1341,6 +1548,7 @@ fn render(ctrl: &Rc<Controller>) {
         Tab::Files => st.current_path.as_str(),
         Tab::Activity => "Active uploads & downloads",
         Tab::Conflicts => "Resolve divergent edits",
+        Tab::Deletions => "Confirm removal from Google Drive or restore",
         Tab::Settings => "Appearance, account & cache",
     };
     w.content_title.set_subtitle(subtitle);
@@ -1382,6 +1590,8 @@ fn render(ctrl: &Rc<Controller>) {
         ("Disconnected", "pill-muted")
     } else if !st.conflicts.is_empty() {
         ("Attention: Conflicts", "pill-conflict")
+    } else if !st.pending_deletions.is_empty() {
+        ("Confirm Deletions", "pill-dirty")
     } else if let Some(acc) = st.active_account_status() {
         if acc.paused {
             ("Paused", "pill-dirty")
@@ -1400,6 +1610,7 @@ fn render(ctrl: &Rc<Controller>) {
     // Sidebar badges
     update_badge(&w.activity_badge, st.transfers.len());
     update_badge(&w.conflicts_badge, st.conflicts.len());
+    update_badge(&w.deletions_badge, st.pending_deletions.len());
 
     // Header buttons
     w.open_folder_btn
@@ -1450,6 +1661,8 @@ fn render(ctrl: &Rc<Controller>) {
     render_activity_view(&st, w);
     // Conflicts view
     render_conflicts_view(ctrl, &st);
+    // Deletions view
+    render_deletions_view(ctrl, &st);
     // Settings view
     render_settings_view(&st, w);
 
@@ -1777,8 +1990,136 @@ fn render_conflicts_view(ctrl: &Rc<Controller>, st: &GuiState) {
     ctrl.widgets.conflicts_inner_stack.set_visible_child_name("list");
 }
 
+fn render_deletions_view(ctrl: &Rc<Controller>, st: &GuiState) {
+    clear_box(&ctrl.widgets.deletions_box);
+    if st.pending_deletions.is_empty() {
+        ctrl.widgets.deletions_inner_stack.set_visible_child_name("empty");
+        return;
+    }
+
+    let summary_group = adw::PreferencesGroup::builder()
+        .title("Pending Deletions")
+        .description("Files removed locally are paused before trashing in Google Drive.")
+        .build();
+    let summary_row = adw::ActionRow::builder()
+        .title(format!(
+            "{} item(s) awaiting confirmation",
+            st.pending_deletions.len()
+        ))
+        .build();
+    let bulk_box = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(6)
+        .valign(gtk::Align::Center)
+        .build();
+
+    let restore_all_btn = gtk::Button::builder()
+        .label("Restore All")
+        .css_classes(["suggested-action"])
+        .build();
+    {
+        let c = ctrl.clone();
+        restore_all_btn.connect_clicked(move |_| {
+            handle_message(
+                &c,
+                Message::ResolveAllDeletions(PendingDeletionAction::Restore),
+            );
+        });
+    }
+    let delete_all_btn = gtk::Button::builder()
+        .label("Delete All")
+        .css_classes(["destructive-action"])
+        .build();
+    {
+        let c = ctrl.clone();
+        delete_all_btn.connect_clicked(move |_| {
+            handle_message(
+                &c,
+                Message::ResolveAllDeletions(PendingDeletionAction::ConfirmDelete),
+            );
+        });
+    }
+    bulk_box.append(&restore_all_btn);
+    bulk_box.append(&delete_all_btn);
+    summary_row.add_suffix(&bulk_box);
+    summary_group.add(&summary_row);
+    ctrl.widgets.deletions_box.append(&summary_group);
+
+    let items_group = adw::PreferencesGroup::builder()
+        .title("Deleted Items")
+        .build();
+    let now = Utc::now().timestamp();
+    for rec in &st.pending_deletions {
+        let icon_name = if rec.kind == NodeKind::Folder {
+            "folder-symbolic"
+        } else {
+            "text-x-generic-symbolic"
+        };
+        let kind_or_size = if rec.kind == NodeKind::Folder {
+            "Folder".to_string()
+        } else {
+            format_bytes(rec.size)
+        };
+        let sub = format!(
+            "{kind_or_size} · Deleted {}",
+            format_relative_time(rec.detected_at, now)
+        );
+        let row = plain_action_row(&rec.local_path, &sub);
+        row.add_prefix(&gtk::Image::from_icon_name(icon_name));
+
+        let btn_box = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(6)
+            .valign(gtk::Align::Center)
+            .build();
+        let restore_btn = gtk::Button::builder()
+            .label("Restore")
+            .css_classes(["suggested-action"])
+            .build();
+        {
+            let c = ctrl.clone();
+            let id = rec.id;
+            restore_btn.connect_clicked(move |_| {
+                handle_message(
+                    &c,
+                    Message::ResolveDeletion {
+                        deletion_id: id,
+                        action: PendingDeletionAction::Restore,
+                    },
+                );
+            });
+        }
+        let delete_btn = gtk::Button::builder()
+            .label("Delete from Drive")
+            .css_classes(["destructive-action"])
+            .build();
+        {
+            let c = ctrl.clone();
+            let id = rec.id;
+            delete_btn.connect_clicked(move |_| {
+                handle_message(
+                    &c,
+                    Message::ResolveDeletion {
+                        deletion_id: id,
+                        action: PendingDeletionAction::ConfirmDelete,
+                    },
+                );
+            });
+        }
+        btn_box.append(&restore_btn);
+        btn_box.append(&delete_btn);
+        row.add_suffix(&btn_box);
+        items_group.add(&row);
+    }
+    ctrl.widgets.deletions_box.append(&items_group);
+    ctrl.widgets.deletions_inner_stack.set_visible_child_name("list");
+}
+
 fn render_settings_view(st: &GuiState, w: &Widgets) {
     w.theme_row.set_selected(st.theme_mode.to_index());
+    let has_account = st.active_account_status().is_some();
+    w.mount_open_btn.set_sensitive(has_account);
+    w.mount_move_btn.set_sensitive(has_account);
 
     if let Some(acc) = st.active_account_status() {
         w.account_email_row.set_subtitle(if acc.email.is_empty() {
@@ -1942,7 +2283,9 @@ fn show_connect_account_dialog(ctrl: &Rc<Controller>) {
 
     let form_group = adw::PreferencesGroup::builder()
         .title("Google Drive OAuth (Desktop PKCE)")
-        .description("Bring your own Google Cloud Desktop OAuth Client ID.")
+        .description(
+            "Free with your own Google Cloud Desktop OAuth Client ID (Testing mode — no CASA fee).",
+        )
         .build();
     form_group.add(&id_row);
     form_group.add(&client_id_row);

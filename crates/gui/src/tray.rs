@@ -42,7 +42,7 @@ impl TrayBadge {
             Self::Idle => "Idle — up to date",
             Self::Syncing => "Syncing…",
             Self::Offline => "Offline",
-            Self::Conflict => "Attention: open conflicts",
+            Self::Conflict => "Attention: conflicts or pending deletions",
             Self::Paused => "Paused",
         }
     }

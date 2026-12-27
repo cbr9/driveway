@@ -2,7 +2,10 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use drivevfs_core::model::{ConflictRecord, ConflictResolution, LocalState, TransferStatus};
+use drivevfs_core::model::{
+    ConflictRecord, ConflictResolution, LocalState, PendingDeletionAction, PendingDeletionRecord,
+    TransferStatus,
+};
 use drivevfs_ipc::{AccountStatus, CacheStatsReport, IpcEvent, NodeSummary, PruneResult};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,17 +80,25 @@ pub enum Tab {
     Files,
     Activity,
     Conflicts,
+    Deletions,
     Settings,
 }
 
 impl Tab {
-    pub const ALL: &'static [Self] = &[Self::Files, Self::Activity, Self::Conflicts, Self::Settings];
+    pub const ALL: &'static [Self] = &[
+        Self::Files,
+        Self::Activity,
+        Self::Conflicts,
+        Self::Deletions,
+        Self::Settings,
+    ];
 
     pub fn title(self) -> &'static str {
         match self {
             Self::Files => "Files",
             Self::Activity => "Activity",
             Self::Conflicts => "Conflicts",
+            Self::Deletions => "Deletions",
             Self::Settings => "Settings",
         }
     }
@@ -97,6 +108,7 @@ impl Tab {
             Self::Files => "files",
             Self::Activity => "activity",
             Self::Conflicts => "conflicts",
+            Self::Deletions => "deletions",
             Self::Settings => "settings",
         }
     }
@@ -105,7 +117,8 @@ impl Tab {
         match index {
             1 => Self::Activity,
             2 => Self::Conflicts,
-            3 => Self::Settings,
+            3 => Self::Deletions,
+            4 => Self::Settings,
             _ => Self::Files,
         }
     }
@@ -151,6 +164,7 @@ pub enum Message {
     DirLoaded(Result<Vec<NodeSummary>, String>),
     TransfersLoaded(Result<Vec<TransferStatus>, String>),
     ConflictsLoaded(Result<Vec<ConflictRecord>, String>),
+    DeletionsLoaded(Result<Vec<PendingDeletionRecord>, String>),
     CacheStatsLoaded(Result<Vec<CacheStatsReport>, String>),
     PinToggle {
         path: String,
@@ -161,6 +175,13 @@ pub enum Message {
         conflict_id: i64,
         resolution: ConflictResolution,
     },
+    ResolveDeletion {
+        deletion_id: i64,
+        action: PendingDeletionAction,
+    },
+    ResolveAllDeletions(PendingDeletionAction),
+    MoveMountFolder,
+    MoveMountConfirmed(PathBuf),
     SyncNow,
     TogglePause,
     HighMbChanged(String),
@@ -198,6 +219,7 @@ pub struct GuiState {
     pub file_filter: FileFilter,
     pub transfers: Vec<TransferStatus>,
     pub conflicts: Vec<ConflictRecord>,
+    pub pending_deletions: Vec<PendingDeletionRecord>,
     pub cache_stats: Vec<CacheStatsReport>,
     pub high_mb_input: String,
     pub low_mb_input: String,
@@ -220,6 +242,7 @@ impl GuiState {
             file_filter: FileFilter::All,
             transfers: Vec::new(),
             conflicts: Vec::new(),
+            pending_deletions: Vec::new(),
             cache_stats: Vec::new(),
             high_mb_input: "5120".into(),
             low_mb_input: "4096".into(),
@@ -366,6 +389,9 @@ impl GuiState {
             Message::ConflictsLoaded(Ok(c)) => {
                 self.conflicts = c.clone();
             }
+            Message::DeletionsLoaded(Ok(items)) => {
+                self.pending_deletions = items.clone();
+            }
             Message::CacheStatsLoaded(Ok(s)) => {
                 if let Some(first) = s.first() {
                     let high_mb = first.high_watermark_bytes / (1024 * 1024);
@@ -424,9 +450,28 @@ impl GuiState {
                         }
                     }
                 }
-                IpcEvent::AccountsChanged
-                | IpcEvent::DeletionPending(_)
-                | IpcEvent::DeletionResolved { .. } => {}
+                IpcEvent::DeletionPending(rec) => {
+                    if let Some(existing) =
+                        self.pending_deletions.iter_mut().find(|d| d.id == rec.id)
+                    {
+                        *existing = rec.clone();
+                    } else {
+                        self.pending_deletions.push(rec.clone());
+                        if let Some(acc) = self.active_account_mut() {
+                            acc.pending_deletions = acc.pending_deletions.saturating_add(1);
+                        }
+                    }
+                }
+                IpcEvent::DeletionResolved { deletion_id, .. } => {
+                    let before = self.pending_deletions.len();
+                    self.pending_deletions.retain(|d| d.id != *deletion_id);
+                    if self.pending_deletions.len() < before {
+                        if let Some(acc) = self.active_account_mut() {
+                            acc.pending_deletions = acc.pending_deletions.saturating_sub(1);
+                        }
+                    }
+                }
+                IpcEvent::AccountsChanged => {}
             },
             Message::ActionDone(Ok(text)) => {
                 self.status_banner = text.clone();
@@ -673,5 +718,73 @@ mod tests {
         }));
         assert!(st.conflicts.is_empty());
         assert_eq!(st.active_account_status().unwrap().open_conflicts, 0);
+    }
+
+    #[test]
+    fn handles_deletions_tab_and_pending_deletion_events() {
+        use drivevfs_core::model::PendingDeletionStatus;
+
+        assert_eq!(Tab::from_index(3), Tab::Deletions);
+        assert_eq!(Tab::from_index(4), Tab::Settings);
+        assert_eq!(Tab::Deletions.stack_name(), "deletions");
+
+        let mut st = GuiState::new(PathBuf::from("/tmp/d.sock"));
+        st.apply_pure(&Message::StatusLoaded(Ok(vec![AccountStatus {
+            account_id: "personal".into(),
+            email: "me@example.com".into(),
+            mount_point: "/home/me/GoogleDrive".into(),
+            online: true,
+            paused: false,
+            syncing: false,
+            last_sync_at: None,
+            last_error: None,
+            quota_limit: Some(1000),
+            quota_usage: 100,
+            pending_uploads: 0,
+            open_conflicts: 0,
+            pending_deletions: 0,
+            cached_bytes: 0,
+        }])));
+
+        let rec = PendingDeletionRecord {
+            id: 11,
+            inode: 120,
+            remote_id: "r-del".into(),
+            local_path: "/Projects/old.md".into(),
+            kind: NodeKind::File,
+            size: 512,
+            status: PendingDeletionStatus::Pending,
+            detected_at: 100,
+        };
+        st.apply_pure(&Message::DeletionsLoaded(Ok(vec![rec.clone()])));
+        assert_eq!(st.pending_deletions.len(), 1);
+
+        let rec2 = PendingDeletionRecord {
+            id: 12,
+            inode: 121,
+            remote_id: "r-del-2".into(),
+            local_path: "/Archive".into(),
+            kind: NodeKind::Folder,
+            size: 0,
+            status: PendingDeletionStatus::Pending,
+            detected_at: 101,
+        };
+        st.apply_pure(&Message::IpcEventReceived(IpcEvent::DeletionPending(
+            rec2.clone(),
+        )));
+        assert_eq!(st.pending_deletions.len(), 2);
+        assert_eq!(st.active_account_status().unwrap().pending_deletions, 1);
+
+        // Duplicate event updates in place without double-counting.
+        st.apply_pure(&Message::IpcEventReceived(IpcEvent::DeletionPending(rec2)));
+        assert_eq!(st.pending_deletions.len(), 2);
+        assert_eq!(st.active_account_status().unwrap().pending_deletions, 1);
+
+        st.apply_pure(&Message::IpcEventReceived(IpcEvent::DeletionResolved {
+            deletion_id: 12,
+            restored: true,
+        }));
+        assert_eq!(st.pending_deletions.len(), 1);
+        assert_eq!(st.active_account_status().unwrap().pending_deletions, 0);
     }
 }

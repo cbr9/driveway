@@ -1,4 +1,6 @@
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use clap::Parser;
@@ -38,16 +40,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     if args.tray_only {
         let rt = tokio::runtime::Runtime::new()?;
-        rt.block_on(run_tray_loop(sock, None))?;
+        rt.block_on(run_tray_loop(sock, None, None))?;
         return Ok(());
     }
 
+    let tray_active = Arc::new(AtomicBool::new(false));
     let tray_rx = if !args.no_tray {
         let (tx, rx) = async_channel::unbounded::<TrayCommand>();
         let tray_sock = sock.clone();
+        let tray_active_thread = Arc::clone(&tray_active);
         std::thread::spawn(move || {
             if let Ok(rt) = tokio::runtime::Runtime::new() {
-                let _ = rt.block_on(run_tray_loop(tray_sock, Some(tx)));
+                let _ = rt.block_on(run_tray_loop(tray_sock, Some(tx), Some(tray_active_thread)));
             }
         });
         Some(rx)
@@ -55,7 +59,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
 
-    drivevfs_gui::gnome::run(sock, cfg_path, tray_rx)?;
+    drivevfs_gui::gnome::run(sock, cfg_path, tray_rx, tray_active)?;
     Ok(())
 }
 
@@ -65,10 +69,13 @@ async fn refresh_tray_status(handle: &ksni::Handle<DriveTray>, client: &IpcClien
             let online = accounts.iter().any(|a| a.online);
             let paused = !accounts.is_empty() && accounts.iter().all(|a| a.paused);
             let syncing = accounts.iter().any(|a| a.syncing);
-            let conflicts: usize = accounts.iter().map(|a| a.open_conflicts).sum();
+            let attention: usize = accounts
+                .iter()
+                .map(|a| a.open_conflicts + a.pending_deletions)
+                .sum();
             let mnt = accounts.first().map(|a| PathBuf::from(&a.mount_point));
             handle
-                .update(|t| t.update_from_status(online, paused, syncing, conflicts, mnt))
+                .update(|t| t.update_from_status(online, paused, syncing, attention, mnt))
                 .await;
         }
         Err(_) => {
@@ -82,10 +89,14 @@ async fn refresh_tray_status(handle: &ksni::Handle<DriveTray>, client: &IpcClien
 async fn run_tray_loop(
     sock: PathBuf,
     ui_tx: Option<async_channel::Sender<TrayCommand>>,
+    tray_active: Option<Arc<AtomicBool>>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let Some(handle) = spawn_tray_graceful(sock.clone(), ui_tx).await else {
         return Ok(());
     };
+    if let Some(ref flag) = tray_active {
+        flag.store(true, Ordering::Relaxed);
+    }
     let client = IpcClient::new(sock);
     let mut reconcile = tokio::time::interval(Duration::from_secs(30));
     reconcile.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
