@@ -1546,11 +1546,10 @@ fn make_badge(pill_class: &str) -> gtk::Label {
 }
 
 fn plain_action_row(title: &str, subtitle: &str) -> adw::ActionRow {
-    let row = adw::ActionRow::builder()
-        .title(title)
-        .subtitle(subtitle)
-        .build();
+    let row = adw::ActionRow::new();
     row.set_use_markup(false);
+    row.set_title(title);
+    row.set_subtitle(subtitle);
     row
 }
 
