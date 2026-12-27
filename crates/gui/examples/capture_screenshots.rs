@@ -18,6 +18,7 @@ use tokio_util::sync::CancellationToken;
 
 struct DemoDaemon {
     tx: broadcast::Sender<IpcEvent>,
+    conflict_staging_path: String,
 }
 
 #[async_trait]
@@ -26,6 +27,7 @@ impl DaemonService for DemoDaemon {
         let now = Utc::now().timestamp();
         match req {
             IpcRequest::Ping => IpcResponse::Pong,
+            IpcRequest::SubscribeEvents => IpcResponse::Subscribed,
             IpcRequest::Status { .. } => IpcResponse::Status {
                 accounts: vec![
                     AccountStatus {
@@ -41,6 +43,7 @@ impl DaemonService for DemoDaemon {
                         quota_usage: (84.6 * 1024.0 * 1024.0 * 1024.0) as u64,
                         pending_uploads: 1,
                         open_conflicts: 1,
+                        pending_deletions: 0,
                         cached_bytes: (2.4 * 1024.0 * 1024.0 * 1024.0) as u64,
                     },
                     AccountStatus {
@@ -56,6 +59,7 @@ impl DaemonService for DemoDaemon {
                         quota_usage: (312.4 * 1024.0 * 1024.0 * 1024.0) as u64,
                         pending_uploads: 0,
                         open_conflicts: 0,
+                        pending_deletions: 0,
                         cached_bytes: (5.8 * 1024.0 * 1024.0 * 1024.0) as u64,
                     },
                 ],
@@ -124,7 +128,7 @@ impl DaemonService for DemoDaemon {
                         pinned: false,
                         dirty: false,
                         read_only: true,
-                        web_view_link: None,
+                        web_view_link: Some("https://docs.google.com/document/d/roadmap-q4".into()),
                         mtime: now,
                     },
                     NodeSummary {
@@ -137,7 +141,7 @@ impl DaemonService for DemoDaemon {
                         pinned: true,
                         dirty: false,
                         read_only: false,
-                        web_view_link: None,
+                        web_view_link: Some("https://drive.google.com/open?id=arch-spec".into()),
                         mtime: now,
                     },
                     NodeSummary {
@@ -150,7 +154,7 @@ impl DaemonService for DemoDaemon {
                         pinned: false,
                         dirty: true,
                         read_only: false,
-                        web_view_link: None,
+                        web_view_link: Some("https://drive.google.com/open?id=budget-2026".into()),
                         mtime: now,
                     },
                     NodeSummary {
@@ -163,7 +167,7 @@ impl DaemonService for DemoDaemon {
                         pinned: false,
                         dirty: false,
                         read_only: false,
-                        web_view_link: None,
+                        web_view_link: Some("https://drive.google.com/open?id=demo-recording".into()),
                         mtime: now,
                     },
                     NodeSummary {
@@ -221,7 +225,7 @@ impl DaemonService for DemoDaemon {
                     remote_md5: Some("12ab34cd56ef7890".into()),
                     base_revision_id: Some("rev-42".into()),
                     remote_revision_id: Some("rev-43".into()),
-                    staging_path: "/home/alex/.cache/drivevfs/conflicts/109.bin".into(),
+                    staging_path: self.conflict_staging_path.clone(),
                     status: ConflictStatus::Open,
                     detected_at: now - 240,
                 }],
@@ -253,8 +257,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let out_dir = PathBuf::from("docs/screenshots");
     std::fs::create_dir_all(&out_dir)?;
 
+    let conflict_file = dir.path().join("launch-plan-local.md");
+    std::fs::write(
+        &conflict_file,
+        "# Q4 Launch Plan\n\n- Ship sequential read-ahead prefetching for large media files\n- Roll out native GNOME GTK4 / libadwaita desktop app\n- Verify live IPC push updates and background pin hydration\n",
+    )?;
+
     let (tx, _) = broadcast::channel(16);
-    let server = IpcServer::new(sock.clone(), Arc::new(DemoDaemon { tx }));
+    let server = IpcServer::new(
+        sock.clone(),
+        Arc::new(DemoDaemon {
+            tx,
+            conflict_staging_path: conflict_file.to_string_lossy().into_owned(),
+        }),
+    );
     let rt = tokio::runtime::Runtime::new()?;
     let listener = {
         let _guard = rt.enter();

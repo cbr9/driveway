@@ -424,7 +424,9 @@ impl GuiState {
                         }
                     }
                 }
-                IpcEvent::AccountsChanged => {}
+                IpcEvent::AccountsChanged
+                | IpcEvent::DeletionPending(_)
+                | IpcEvent::DeletionResolved { .. } => {}
             },
             Message::ActionDone(Ok(text)) => {
                 self.status_banner = text.clone();
@@ -514,6 +516,7 @@ mod tests {
             quota_usage: 200,
             pending_uploads: 0,
             open_conflicts: 0,
+            pending_deletions: 0,
             cached_bytes: 0,
         }])));
         assert!(st.connected);
@@ -612,6 +615,7 @@ mod tests {
             quota_usage: 100,
             pending_uploads: 0,
             open_conflicts: 0,
+            pending_deletions: 0,
             cached_bytes: 0,
         }])));
 

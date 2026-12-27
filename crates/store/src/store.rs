@@ -11,10 +11,10 @@ use drivevfs_core::disambiguate::{disambiguate_siblings, sanitize_name, SiblingE
 use drivevfs_core::error::{CoreError, CoreResult};
 use drivevfs_core::gdoc::render_gdoc_desktop_stub;
 use drivevfs_core::model::{
-    ConflictRecord, ConflictStatus, LocalState, NodeKind, RemoteNode, SharedDrive,
-    FIRST_DYNAMIC_INODE, ROOT_INODE, SHARED_DRIVES_DIR_NAME, SHARED_DRIVES_REMOTE_ID,
-    SHARED_DRIVES_ROOT_INODE, SHARED_WITH_ME_DIR_NAME, SHARED_WITH_ME_INODE,
-    SHARED_WITH_ME_REMOTE_ID,
+    ConflictRecord, ConflictStatus, LocalState, NodeKind, PendingDeletionRecord,
+    PendingDeletionStatus, RemoteNode, SharedDrive, FIRST_DYNAMIC_INODE, ROOT_INODE,
+    SHARED_DRIVES_DIR_NAME, SHARED_DRIVES_REMOTE_ID, SHARED_DRIVES_ROOT_INODE,
+    SHARED_WITH_ME_DIR_NAME, SHARED_WITH_ME_INODE, SHARED_WITH_ME_REMOTE_ID,
 };
 
 use crate::migrations::{db_err, migrate};
@@ -1059,6 +1059,127 @@ impl Store {
         Ok(Some(existing))
     }
 
+    pub fn restore_trashed_node(&self, inode: u64) -> CoreResult<Option<NodeRow>> {
+        let mut conn = self.lock();
+        let tx = conn.transaction().map_err(db_err)?;
+        let Some(existing) = query_node_by_inode_conn(&tx, inode)? else {
+            return Ok(None);
+        };
+
+        // Restore any trashed ancestor folders along the chain up to root.
+        let mut cur_parent = existing.parent_inode;
+        let mut affected_parents = BTreeSet::new();
+        while let Some(pi) = cur_parent {
+            let Some(pnode) = query_node_by_inode_conn(&tx, pi)? else {
+                break;
+            };
+            if pnode.trashed {
+                let tmp = format!("__drivevfs_tmp__{}", pnode.inode);
+                tx.execute(
+                    "UPDATE nodes SET trashed = 0, display_name = ?1 WHERE inode = ?2",
+                    params![tmp, pnode.inode as i64],
+                )
+                .map_err(db_err)?;
+                if let Some(gp) = pnode.parent_inode {
+                    affected_parents.insert(gp);
+                }
+            }
+            cur_parent = pnode.parent_inode;
+        }
+
+        let tmp = format!("__drivevfs_tmp__{inode}");
+        tx.execute(
+            "UPDATE nodes SET trashed = 0, display_name = ?1 WHERE inode = ?2",
+            params![tmp, inode as i64],
+        )
+        .map_err(db_err)?;
+        if let Some(pi) = existing.parent_inode {
+            affected_parents.insert(pi);
+        }
+        for pi in affected_parents {
+            recompute_sibling_names(&tx, pi)?;
+        }
+
+        let restored = query_node_by_inode_conn(&tx, inode)?;
+        tx.commit().map_err(db_err)?;
+        Ok(restored)
+    }
+
+    // --- Pending Deletions ---
+
+    pub fn insert_pending_deletion(
+        &self,
+        inode: u64,
+        remote_id: &str,
+        local_path: &str,
+        kind: NodeKind,
+        size: u64,
+    ) -> CoreResult<i64> {
+        let now = Utc::now().timestamp();
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO pending_deletions (inode, remote_id, local_path, kind, size, status, detected_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'pending', ?6)",
+            params![
+                inode as i64,
+                remote_id,
+                local_path,
+                kind.as_str(),
+                size as i64,
+                now
+            ],
+        )
+        .map_err(db_err)?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    pub fn list_pending_deletions(&self) -> CoreResult<Vec<PendingDeletionRecord>> {
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, inode, remote_id, local_path, kind, size, status, detected_at
+                 FROM pending_deletions
+                 WHERE status = 'pending'
+                 ORDER BY detected_at ASC, id ASC",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map([], row_to_pending_deletion)
+            .map_err(db_err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(db_err)?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_pending_deletion(&self, id: i64) -> CoreResult<Option<PendingDeletionRecord>> {
+        let conn = self.lock();
+        conn.query_row(
+            "SELECT id, inode, remote_id, local_path, kind, size, status, detected_at
+             FROM pending_deletions
+             WHERE id = ?1",
+            params![id],
+            row_to_pending_deletion,
+        )
+        .optional()
+        .map_err(db_err)
+    }
+
+    pub fn update_pending_deletion_status(
+        &self,
+        id: i64,
+        status: PendingDeletionStatus,
+    ) -> CoreResult<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE pending_deletions SET status = ?1 WHERE id = ?2",
+            params![status.as_str(), id],
+        )
+        .map_err(db_err)?;
+        Ok(())
+    }
+
     pub fn mark_synced(&self, inode: u64, remote: &RemoteNode, new_gen: u64) -> CoreResult<()> {
         let mut conn = self.lock();
         let tx = conn.transaction().map_err(db_err)?;
@@ -1702,6 +1823,19 @@ fn row_to_node(r: &Row<'_>) -> rusqlite::Result<NodeRow> {
     })
 }
 
+fn row_to_pending_deletion(r: &Row<'_>) -> rusqlite::Result<PendingDeletionRecord> {
+    Ok(PendingDeletionRecord {
+        id: r.get(0)?,
+        inode: r.get::<_, i64>(1)? as u64,
+        remote_id: r.get(2)?,
+        local_path: r.get(3)?,
+        kind: NodeKind::parse(&r.get::<_, String>(4)?),
+        size: r.get::<_, i64>(5)? as u64,
+        status: PendingDeletionStatus::parse(&r.get::<_, String>(6)?),
+        detected_at: r.get(7)?,
+    })
+}
+
 fn row_to_upload_job(r: &Row<'_>) -> rusqlite::Result<UploadJob> {
     Ok(UploadJob {
         id: r.get(0)?,
@@ -2120,5 +2254,31 @@ mod tests {
         assert_eq!(retry.upload_uri.as_deref(), Some("https://upload/session/1"));
         s.complete_upload(job_id).unwrap();
         assert!(s.list_pending_uploads().unwrap().is_empty());
+    }
+
+    #[test]
+    fn pending_deletions_and_restore_trashed_node() {
+        let s = test_store();
+        s.upsert_remote_nodes(&[make_file("del-1", Some("root-1"), "keep.txt", 1, "m1")])
+            .unwrap();
+        let node = s.get_node_by_remote_id("del-1").unwrap().unwrap();
+        s.trash_local_node(node.inode).unwrap();
+        assert!(s.resolve_path("/keep.txt").unwrap().is_none());
+
+        let del_id = s
+            .insert_pending_deletion(node.inode, "del-1", "/keep.txt", NodeKind::File, 100)
+            .unwrap();
+        let pending = s.list_pending_deletions().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].id, del_id);
+        assert_eq!(pending[0].local_path, "/keep.txt");
+
+        let restored = s.restore_trashed_node(node.inode).unwrap().unwrap();
+        assert!(!restored.trashed);
+        assert!(s.resolve_path("/keep.txt").unwrap().is_some());
+
+        s.update_pending_deletion_status(del_id, PendingDeletionStatus::Restored)
+            .unwrap();
+        assert!(s.list_pending_deletions().unwrap().is_empty());
     }
 }

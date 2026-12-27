@@ -1,3 +1,3 @@
 pub mod controller;
 
-pub use controller::{AccountRuntime, DaemonController};
+pub use controller::{ingest_offline_mount_files, AccountRuntime, DaemonController};

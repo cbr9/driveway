@@ -244,6 +244,51 @@ pub struct ConflictRecord {
     pub detected_at: i64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PendingDeletionStatus {
+    Pending,
+    ConfirmedDelete,
+    Restored,
+}
+
+impl PendingDeletionStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::ConfirmedDelete => "confirmed_delete",
+            Self::Restored => "restored",
+        }
+    }
+
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "confirmed_delete" => Self::ConfirmedDelete,
+            "restored" => Self::Restored,
+            _ => Self::Pending,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PendingDeletionAction {
+    ConfirmDelete,
+    Restore,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingDeletionRecord {
+    pub id: i64,
+    pub inode: u64,
+    pub remote_id: String,
+    pub local_path: String,
+    pub kind: NodeKind,
+    pub size: u64,
+    pub status: PendingDeletionStatus,
+    pub detected_at: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CacheInvalidation {
     Inode(u64),

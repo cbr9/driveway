@@ -3,8 +3,10 @@ use std::sync::Arc;
 use chrono::Utc;
 use drivevfs_core::config::{AccountConfig, Config};
 use drivevfs_core::credentials::{CredentialStore, MemoryCredentialStore};
-use drivevfs_core::model::{ConflictResolution, OAuthTokens, ROOT_INODE};
-use drivevfs_daemon::DaemonController;
+use drivevfs_core::model::{
+    ConflictResolution, OAuthTokens, PendingDeletionAction, ROOT_INODE,
+};
+use drivevfs_daemon::{ingest_offline_mount_files, DaemonController};
 use drivevfs_ipc::{IpcClient, IpcServer};
 use drivevfs_mock_gdrive::MockGDriveServer;
 use drivevfs_gdrive::RetryPolicy;
@@ -59,6 +61,7 @@ async fn multi_account_daemon_serves_all_ipc_operations() {
                 include_shared_with_me: true,
                 read_only: false,
                 use_file_keyring: false,
+                confirm_deletions: true,
             },
             AccountConfig {
                 id: "work".into(),
@@ -72,6 +75,7 @@ async fn multi_account_daemon_serves_all_ipc_operations() {
                 include_shared_with_me: true,
                 read_only: false,
                 use_file_keyring: false,
+                confirm_deletions: true,
             },
         ],
     };
@@ -241,6 +245,7 @@ async fn set_cache_limits_persists_and_reload_config_updates_accounts() {
             include_shared_with_me: true,
             read_only: false,
             use_file_keyring: false,
+            confirm_deletions: true,
         }],
     };
     cfg.save(&cfg_path).unwrap();
@@ -285,6 +290,7 @@ async fn set_cache_limits_persists_and_reload_config_updates_accounts() {
         include_shared_with_me: true,
         read_only: false,
         use_file_keyring: false,
+        confirm_deletions: true,
     });
     cfg.save(&cfg_path).unwrap();
     client.reload_config().await.unwrap();
@@ -310,6 +316,259 @@ async fn set_cache_limits_persists_and_reload_config_updates_accounts() {
     let remaining = client.status(None).await.unwrap();
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].account_id, "acc2");
+
+    cancel.cancel();
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn offline_files_ingested_before_mount_and_synced() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = MockGDriveServer::start().await;
+    let mnt = dir.path().join("mnt");
+    std::fs::create_dir_all(mnt.join("SubFolder")).unwrap();
+    std::fs::write(mnt.join("root-offline.txt"), b"added while stopped").unwrap();
+    std::fs::write(mnt.join("SubFolder/nested.txt"), b"nested offline").unwrap();
+
+    let creds = Arc::new(MemoryCredentialStore::new());
+    creds
+        .save_tokens(
+            "acc1",
+            &OAuthTokens {
+                access_token: "tok".into(),
+                refresh_token: "ref".into(),
+                expires_at: Utc::now().timestamp() + 3600,
+            },
+        )
+        .await
+        .unwrap();
+    let cfg = Config {
+        cache_dir: dir.path().join("cache"),
+        data_dir: dir.path().join("data"),
+        ipc_socket_path: dir.path().join("s.sock"),
+        chunk_size_bytes: 1024,
+        upload_chunk_bytes: 256 * 1024,
+        poll_interval_secs: 60,
+        cache_high_watermark_bytes: 1024 * 1024,
+        cache_low_watermark_bytes: 512 * 1024,
+        accounts: vec![AccountConfig {
+            id: "acc1".into(),
+            email: "u@example.com".into(),
+            mount_point: mnt.clone(),
+            oauth_client_id: "cid".into(),
+            oauth_client_secret: None,
+            api_base_url: srv.base_url(),
+            oauth_base_url: srv.base_url(),
+            include_shared_drives: true,
+            include_shared_with_me: true,
+            read_only: false,
+            use_file_keyring: false,
+            confirm_deletions: true,
+        }],
+    };
+    let controller =
+        DaemonController::from_config(&cfg, RetryPolicy::fast_for_tests(), Some(creds)).unwrap();
+    controller.initial_sync_all().await;
+
+    let rt = controller.account("acc1").unwrap();
+    let count = ingest_offline_mount_files(&rt).await.unwrap();
+    assert_eq!(count, 2);
+    // Mount dir must be empty so FUSE can mount cleanly.
+    assert!(std::fs::read_dir(&mnt).unwrap().next().is_none());
+
+    rt.engine.drain_uploads().await.unwrap();
+    let root_file = srv.get_file_by_name(&srv.root_id(), "root-offline.txt").unwrap();
+    assert_eq!(root_file.content, b"added while stopped");
+    let sub_dir = srv.get_file_by_name(&srv.root_id(), "SubFolder").unwrap();
+    let nested = srv.get_file_by_name(&sub_dir.id, "nested.txt").unwrap();
+    assert_eq!(nested.content, b"nested offline");
+}
+
+#[tokio::test]
+async fn move_mount_relocates_folder_and_persists_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = MockGDriveServer::start().await;
+    let old_mnt = dir.path().join("old-drive");
+    let new_mnt = dir.path().join("new-drive");
+    std::fs::create_dir_all(&old_mnt).unwrap();
+
+    let creds = Arc::new(MemoryCredentialStore::new());
+    creds
+        .save_tokens(
+            "acc1",
+            &OAuthTokens {
+                access_token: "tok".into(),
+                refresh_token: "ref".into(),
+                expires_at: Utc::now().timestamp() + 3600,
+            },
+        )
+        .await
+        .unwrap();
+    let sock = dir.path().join("mv.sock");
+    let cfg_path = dir.path().join("config.toml");
+    let cfg = Config {
+        cache_dir: dir.path().join("cache"),
+        data_dir: dir.path().join("data"),
+        ipc_socket_path: sock.clone(),
+        chunk_size_bytes: 1024,
+        upload_chunk_bytes: 256 * 1024,
+        poll_interval_secs: 60,
+        cache_high_watermark_bytes: 1024 * 1024,
+        cache_low_watermark_bytes: 512 * 1024,
+        accounts: vec![AccountConfig {
+            id: "acc1".into(),
+            email: "u@example.com".into(),
+            mount_point: old_mnt.clone(),
+            oauth_client_id: "cid".into(),
+            oauth_client_secret: None,
+            api_base_url: srv.base_url(),
+            oauth_base_url: srv.base_url(),
+            include_shared_drives: true,
+            include_shared_with_me: true,
+            read_only: false,
+            use_file_keyring: false,
+            confirm_deletions: true,
+        }],
+    };
+    cfg.save(&cfg_path).unwrap();
+
+    let controller = Arc::new(
+        DaemonController::from_config_with_path(
+            &cfg,
+            Some(cfg_path.clone()),
+            RetryPolicy::fast_for_tests(),
+            Some(creds),
+        )
+        .unwrap(),
+    );
+    controller.initial_sync_all().await;
+
+    let server = IpcServer::new(sock.clone(), controller.clone());
+    let listener = server.bind().unwrap();
+    let cancel = CancellationToken::new();
+    let c2 = cancel.clone();
+    let task = tokio::spawn(async move { server.serve_listener(listener, c2).await.unwrap() });
+
+    let client = IpcClient::new(sock);
+    let mut events = client.subscribe_events().await.unwrap();
+    client
+        .move_mount(Some("acc1".into()), new_mnt.to_string_lossy().into_owned())
+        .await
+        .unwrap();
+
+    assert!(!old_mnt.exists());
+    assert!(new_mnt.is_dir());
+    let saved = Config::load(&cfg_path).unwrap();
+    assert_eq!(saved.accounts[0].mount_point, new_mnt);
+    assert_eq!(controller.account("acc1").unwrap().mount_point(), new_mnt);
+
+    let mut saw_change = false;
+    for _ in 0..8 {
+        if let Ok(Some(ev)) =
+            tokio::time::timeout(std::time::Duration::from_millis(200), events.recv()).await
+        {
+            if matches!(ev, drivevfs_ipc::IpcEvent::AccountsChanged) {
+                saw_change = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_change);
+
+    cancel.cancel();
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn delete_confirmation_can_restore_or_trash_remote() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = MockGDriveServer::start().await;
+    srv.seed_file("f_keep", &srv.root_id(), "keep.txt", b"stay".to_vec(), true);
+    srv.seed_file("f_drop", &srv.root_id(), "drop.txt", b"gone".to_vec(), true);
+
+    let creds = Arc::new(MemoryCredentialStore::new());
+    creds
+        .save_tokens(
+            "acc1",
+            &OAuthTokens {
+                access_token: "tok".into(),
+                refresh_token: "ref".into(),
+                expires_at: Utc::now().timestamp() + 3600,
+            },
+        )
+        .await
+        .unwrap();
+    let sock = dir.path().join("del.sock");
+    let cfg = Config {
+        cache_dir: dir.path().join("cache"),
+        data_dir: dir.path().join("data"),
+        ipc_socket_path: sock.clone(),
+        chunk_size_bytes: 1024,
+        upload_chunk_bytes: 256 * 1024,
+        poll_interval_secs: 60,
+        cache_high_watermark_bytes: 1024 * 1024,
+        cache_low_watermark_bytes: 512 * 1024,
+        accounts: vec![AccountConfig {
+            id: "acc1".into(),
+            email: "u@example.com".into(),
+            mount_point: dir.path().join("mnt"),
+            oauth_client_id: "cid".into(),
+            oauth_client_secret: None,
+            api_base_url: srv.base_url(),
+            oauth_base_url: srv.base_url(),
+            include_shared_drives: true,
+            include_shared_with_me: true,
+            read_only: false,
+            use_file_keyring: false,
+            confirm_deletions: true,
+        }],
+    };
+    let controller = Arc::new(
+        DaemonController::from_config(&cfg, RetryPolicy::fast_for_tests(), Some(creds)).unwrap(),
+    );
+    controller.initial_sync_all().await;
+
+    let server = IpcServer::new(sock.clone(), controller.clone());
+    let listener = server.bind().unwrap();
+    let cancel = CancellationToken::new();
+    let c2 = cancel.clone();
+    let task = tokio::spawn(async move { server.serve_listener(listener, c2).await.unwrap() });
+
+    let rt = controller.account("acc1").unwrap();
+    let req = Request::default();
+    rt.fs.unlink(req, ROOT_INODE, OsStr::new("keep.txt")).await.unwrap();
+    rt.fs.unlink(req, ROOT_INODE, OsStr::new("drop.txt")).await.unwrap();
+    rt.engine.drain_uploads().await.unwrap();
+
+    // Neither file should be trashed remotely yet!
+    assert!(srv.get_file_by_name(&srv.root_id(), "keep.txt").is_some());
+    assert!(srv.get_file_by_name(&srv.root_id(), "drop.txt").is_some());
+
+    let client = IpcClient::new(sock);
+    let pending = client.pending_deletions(Some("acc1".into())).await.unwrap();
+    assert_eq!(pending.len(), 2);
+
+    let keep_del = pending.iter().find(|d| d.local_path == "/keep.txt").unwrap();
+    let drop_del = pending.iter().find(|d| d.local_path == "/drop.txt").unwrap();
+
+    client
+        .resolve_deletion(Some("acc1".into()), keep_del.id, PendingDeletionAction::Restore)
+        .await
+        .unwrap();
+    client
+        .resolve_deletion(
+            Some("acc1".into()),
+            drop_del.id,
+            PendingDeletionAction::ConfirmDelete,
+        )
+        .await
+        .unwrap();
+
+    rt.engine.drain_uploads().await.unwrap();
+    assert!(rt.fs.lookup(req, ROOT_INODE, OsStr::new("keep.txt")).await.is_ok());
+    assert!(srv.get_file_by_name(&srv.root_id(), "keep.txt").is_some());
+    assert!(srv.get_file_by_name(&srv.root_id(), "drop.txt").is_none());
+    assert!(client.pending_deletions(Some("acc1".into())).await.unwrap().is_empty());
 
     cancel.cancel();
     task.await.unwrap();

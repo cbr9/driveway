@@ -1,7 +1,8 @@
 use serde::{Deserialize, Serialize};
 
 use drivevfs_core::model::{
-    ConflictRecord, ConflictResolution, ConflictStatus, LocalState, NodeKind, TransferStatus,
+    ConflictRecord, ConflictResolution, ConflictStatus, LocalState, NodeKind,
+    PendingDeletionAction, PendingDeletionRecord, TransferStatus,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -18,6 +19,8 @@ pub struct AccountStatus {
     pub quota_usage: u64,
     pub pending_uploads: usize,
     pub open_conflicts: usize,
+    #[serde(default)]
+    pub pending_deletions: usize,
     pub cached_bytes: u64,
 }
 
@@ -106,6 +109,18 @@ pub enum IpcRequest {
         account_id: Option<String>,
         paused: bool,
     },
+    MoveMount {
+        account_id: Option<String>,
+        new_mount_point: String,
+    },
+    PendingDeletions {
+        account_id: Option<String>,
+    },
+    ResolveDeletion {
+        account_id: Option<String>,
+        deletion_id: i64,
+        action: PendingDeletionAction,
+    },
     ReloadConfig,
     SubscribeEvents,
 }
@@ -121,6 +136,7 @@ pub enum IpcResponse {
     PinnedCount { affected_files: usize },
     Transfers { transfers: Vec<TransferStatus> },
     Conflicts { conflicts: Vec<ConflictRecord> },
+    PendingDeletions { deletions: Vec<PendingDeletionRecord> },
     CacheStats { stats: Vec<CacheStatsReport> },
     Pruned(PruneResult),
     Subscribed,
@@ -143,6 +159,11 @@ pub enum IpcEvent {
     ConflictResolved {
         conflict_id: i64,
         status: ConflictStatus,
+    },
+    DeletionPending(PendingDeletionRecord),
+    DeletionResolved {
+        deletion_id: i64,
+        restored: bool,
     },
     AccountsChanged,
 }

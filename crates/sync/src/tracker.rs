@@ -4,7 +4,9 @@ use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
-use drivevfs_core::model::{ConflictRecord, ConflictStatus, TransferStatus};
+use drivevfs_core::model::{
+    ConflictRecord, ConflictStatus, PendingDeletionRecord, TransferStatus,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AccountRuntimeState {
@@ -24,6 +26,8 @@ pub enum SyncEvent {
     TransferRemoved { id: String },
     ConflictDetected(ConflictRecord),
     ConflictResolved { conflict_id: i64, status: ConflictStatus },
+    DeletionPending(PendingDeletionRecord),
+    DeletionResolved { deletion_id: i64, restored: bool },
 }
 
 pub struct TransferTracker {
@@ -129,5 +133,16 @@ impl TransferTracker {
         let _ = self
             .events
             .send(SyncEvent::ConflictResolved { conflict_id, status });
+    }
+
+    pub fn emit_deletion_pending(&self, record: PendingDeletionRecord) {
+        let _ = self.events.send(SyncEvent::DeletionPending(record));
+    }
+
+    pub fn emit_deletion_resolved(&self, deletion_id: i64, restored: bool) {
+        let _ = self.events.send(SyncEvent::DeletionResolved {
+            deletion_id,
+            restored,
+        });
     }
 }

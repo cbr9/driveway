@@ -1172,7 +1172,9 @@ fn handle_message(ctrl: &Rc<Controller>, msg: Message) {
             IpcEvent::AccountsChanged | IpcEvent::ConflictResolved { .. } => refresh_all(ctrl),
             IpcEvent::StatusChanged { .. }
             | IpcEvent::TransferUpdated(_)
-            | IpcEvent::TransferRemoved { .. } => {}
+            | IpcEvent::TransferRemoved { .. }
+            | IpcEvent::DeletionPending(_)
+            | IpcEvent::DeletionResolved { .. } => {}
         },
         Message::PinToggle {
             path,
@@ -2075,6 +2077,7 @@ fn show_connect_account_dialog(ctrl: &Rc<Controller>) {
                     include_shared_with_me: true,
                     read_only: false,
                     use_file_keyring,
+                    confirm_deletions: true,
                 });
                 cfg.save(&cfg_path).map_err(|e| e.to_string())?;
                 let _ = IpcClient::new(sock).reload_config().await;

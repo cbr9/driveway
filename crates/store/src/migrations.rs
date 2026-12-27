@@ -122,6 +122,20 @@ pub fn migrate(conn: &Connection) -> CoreResult<()> {
 
         CREATE INDEX IF NOT EXISTS idx_conflicts_status
             ON conflicts(status, detected_at);
+
+        CREATE TABLE IF NOT EXISTS pending_deletions (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            inode       INTEGER NOT NULL,
+            remote_id   TEXT NOT NULL,
+            local_path  TEXT NOT NULL,
+            kind        TEXT NOT NULL,
+            size        INTEGER NOT NULL DEFAULT 0,
+            status      TEXT NOT NULL DEFAULT 'pending',
+            detected_at INTEGER NOT NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_pending_deletions_status
+            ON pending_deletions(status, detected_at);
         ",
     )
     .map_err(db_err)?;

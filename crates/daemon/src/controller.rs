@@ -1,11 +1,13 @@
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use chrono::Utc;
 use fuse3::raw::MountHandle;
+use serde_json::json;
 use tokio::sync::{broadcast, Mutex, Notify};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
@@ -14,7 +16,7 @@ use drivevfs_cache::BlockCache;
 use drivevfs_core::config::{AccountConfig, Config};
 use drivevfs_core::credentials::{CredentialStore, FileCredentialStore};
 use drivevfs_core::error::{CoreError, CoreResult};
-use drivevfs_core::model::NodeKind;
+use drivevfs_core::model::{NodeKind, ROOT_INODE};
 use drivevfs_gdrive::{
     build_http_client_for_url, GDriveClient, KeyringCredentialStore, RetryPolicy, TokenManager,
 };
@@ -22,13 +24,13 @@ use drivevfs_ipc::{
     AccountStatus, CacheStatsReport, DaemonService, IpcEvent, IpcRequest, IpcResponse,
     NodeSummary, PruneResult,
 };
-use drivevfs_store::Store;
+use drivevfs_store::{Store, UploadOpKind};
 use drivevfs_sync::{SyncEngine, SyncEvent, TransferTracker};
 use drivevfs_vfs::{cleanup_stale_mount, mount_unprivileged, DriveFs};
 
 pub struct AccountRuntime {
     pub account_id: String,
-    pub mount_point: PathBuf,
+    mount_point: RwLock<PathBuf>,
     pub read_only: bool,
     pub store: Store,
     pub cache: Arc<BlockCache>,
@@ -37,6 +39,16 @@ pub struct AccountRuntime {
     pub sync_notify: Arc<Notify>,
     cancel: CancellationToken,
     mount_handle: Mutex<Option<MountHandle>>,
+}
+
+impl AccountRuntime {
+    pub fn mount_point(&self) -> PathBuf {
+        self.mount_point.read().unwrap().clone()
+    }
+
+    pub fn set_mount_point(&self, path: PathBuf) {
+        *self.mount_point.write().unwrap() = path;
+    }
 }
 
 pub struct DaemonController {
@@ -156,14 +168,22 @@ impl DaemonController {
         self.fuse_enabled.store(true, Ordering::Relaxed);
         let targets = self.resolve_targets(None).unwrap_or_default();
         for rt in targets {
-            info!(account = %rt.account_id, mount_point = ?rt.mount_point, "mounting fuse3 filesystem");
-            cleanup_stale_mount(&rt.mount_point);
-            match mount_unprivileged(rt.fs.clone(), &rt.mount_point, rt.read_only).await {
+            let mnt = rt.mount_point();
+            info!(account = %rt.account_id, mount_point = ?mnt, "mounting fuse3 filesystem");
+            cleanup_stale_mount(&mnt);
+            if !rt.read_only {
+                match ingest_offline_mount_files(&rt).await {
+                    Ok(n) if n > 0 => info!(account = %rt.account_id, count = n, "ingested offline files for sync"),
+                    Ok(_) => {}
+                    Err(e) => warn!(account = %rt.account_id, error = %e, "offline mount ingest failed"),
+                }
+            }
+            match mount_unprivileged(rt.fs.clone(), &mnt, rt.read_only).await {
                 Ok(handle) => {
                     *rt.mount_handle.lock().await = Some(handle);
                 }
                 Err(e) => {
-                    warn!(account = %rt.account_id, mount_point = ?rt.mount_point, error = %e, "failed mounting account; continuing with remaining accounts");
+                    warn!(account = %rt.account_id, mount_point = ?mnt, error = %e, "failed mounting account; continuing with remaining accounts");
                     rt.engine
                         .tracker()
                         .mark_error(false, format!("mount failed: {e}"));
@@ -178,12 +198,87 @@ impl DaemonController {
         for rt in targets {
             rt.cancel.cancel();
             if let Some(handle) = rt.mount_handle.lock().await.take() {
-                info!(account = %rt.account_id, mount_point = ?rt.mount_point, "unmounting fuse3 filesystem");
+                let mnt = rt.mount_point();
+                info!(account = %rt.account_id, mount_point = ?mnt, "unmounting fuse3 filesystem");
                 if let Err(e) = handle.unmount().await {
                     warn!(account = %rt.account_id, error = %e, "unmount error");
                 }
             }
         }
+    }
+
+    pub async fn move_mount(
+        &self,
+        account_id: Option<&str>,
+        raw_new_mount: PathBuf,
+    ) -> CoreResult<PathBuf> {
+        let rt = self.resolve_one(account_id)?;
+        let new_path = expand_tilde_path(&raw_new_mount);
+        if new_path.as_os_str().is_empty() {
+            return Err(CoreError::InvalidConfig("new mount point cannot be empty".into()));
+        }
+        let old_mount = rt.mount_point();
+        if new_path == old_mount {
+            return Ok(new_path);
+        }
+        if new_path.starts_with(&old_mount) {
+            return Err(CoreError::InvalidConfig(
+                "new mount point cannot be inside the current Google Drive folder".into(),
+            ));
+        }
+        if new_path.exists() && !new_path.is_dir() {
+            return Err(CoreError::InvalidConfig(format!(
+                "{} exists and is not a directory",
+                new_path.display()
+            )));
+        }
+        for other in self.resolve_targets(None)? {
+            if other.account_id != rt.account_id && other.mount_point() == new_path {
+                return Err(CoreError::InvalidConfig(format!(
+                    "mount point {} is already used by account '{}'",
+                    new_path.display(),
+                    other.account_id
+                )));
+            }
+        }
+
+        if let Some(handle) = rt.mount_handle.lock().await.take() {
+            info!(account = %rt.account_id, from = ?old_mount, "unmounting before moving Google Drive folder");
+            handle.unmount().await.map_err(CoreError::Io)?;
+        }
+
+        if !rt.read_only && old_mount.exists() {
+            let _ = ingest_offline_mount_files(&rt).await;
+        }
+        if old_mount.exists() {
+            let _ = std::fs::remove_dir(&old_mount);
+        }
+
+        std::fs::create_dir_all(&new_path)?;
+        rt.set_mount_point(new_path.clone());
+        if !rt.read_only {
+            let _ = ingest_offline_mount_files(&rt).await;
+        }
+
+        let updated_cfg = {
+            let mut cfg = self.config.lock().unwrap();
+            if let Some(acc) = cfg.accounts.iter_mut().find(|a| a.id == rt.account_id) {
+                acc.mount_point = new_path.clone();
+            }
+            cfg.clone()
+        };
+        if let Some(ref path) = self.config_path {
+            updated_cfg.save(path)?;
+        }
+
+        if self.fuse_enabled.load(Ordering::Relaxed) {
+            cleanup_stale_mount(&new_path);
+            let handle = mount_unprivileged(rt.fs.clone(), &new_path, rt.read_only).await?;
+            *rt.mount_handle.lock().await = Some(handle);
+        }
+
+        let _ = self.events.send(IpcEvent::AccountsChanged);
+        Ok(new_path)
     }
 
     pub fn run_all_background(&self, cancel: CancellationToken) {
@@ -276,8 +371,12 @@ impl DaemonController {
                 }
             }
             if fuse_on {
-                cleanup_stale_mount(&rt.mount_point);
-                match mount_unprivileged(rt.fs.clone(), &rt.mount_point, rt.read_only).await {
+                let mnt = rt.mount_point();
+                cleanup_stale_mount(&mnt);
+                if !rt.read_only {
+                    let _ = ingest_offline_mount_files(&rt).await;
+                }
+                match mount_unprivileged(rt.fs.clone(), &mnt, rt.read_only).await {
                     Ok(handle) => {
                         *rt.mount_handle.lock().await = Some(handle);
                     }
@@ -375,8 +474,9 @@ fn build_account_runtime(
         cache.clone(),
         client,
         sync_notify.clone(),
-        tracker,
+        tracker.clone(),
     ));
+    let tracker_for_fs = tracker;
     let fs = DriveFs::new(
         store.clone(),
         cache.clone(),
@@ -384,7 +484,11 @@ fn build_account_runtime(
         acc.read_only,
         uid,
         gid,
-    );
+    )
+    .with_confirm_deletions(acc.confirm_deletions)
+    .with_deletion_callback(Arc::new(move |rec| {
+        tracker_for_fs.emit_deletion_pending(rec);
+    }));
     let cancel = CancellationToken::new();
     let (inv_tx, mut inv_rx) = tokio::sync::mpsc::unbounded_channel();
     engine.set_invalidation_sender(inv_tx);
@@ -404,7 +508,7 @@ fn build_account_runtime(
 
     Ok(AccountRuntime {
         account_id: acc.id.clone(),
-        mount_point: acc.mount_point.clone(),
+        mount_point: RwLock::new(acc.mount_point.clone()),
         read_only: acc.read_only,
         store,
         cache,
@@ -437,6 +541,14 @@ fn bridge_events(mut rx: broadcast::Receiver<SyncEvent>, tx: broadcast::Sender<I
                         } => IpcEvent::ConflictResolved {
                             conflict_id,
                             status,
+                        },
+                        SyncEvent::DeletionPending(rec) => IpcEvent::DeletionPending(rec),
+                        SyncEvent::DeletionResolved {
+                            deletion_id,
+                            restored,
+                        } => IpcEvent::DeletionResolved {
+                            deletion_id,
+                            restored,
                         },
                     };
                     let _ = tx.send(mapped);
@@ -476,11 +588,12 @@ impl DaemonController {
                     let meta = rt.store.sync_meta()?;
                     let pending_uploads = rt.store.list_pending_uploads()?.len();
                     let open_conflicts = rt.store.list_open_conflicts()?.len();
+                    let pending_deletions = rt.store.list_pending_deletions()?.len();
                     let cache_stats = rt.cache.stats()?;
                     accounts.push(AccountStatus {
                         account_id: rt.account_id.clone(),
                         email: meta.as_ref().map(|m| m.email.clone()).unwrap_or_default(),
-                        mount_point: rt.mount_point.to_string_lossy().into_owned(),
+                        mount_point: rt.mount_point().to_string_lossy().into_owned(),
                         online: st.online,
                         paused: st.paused,
                         syncing: st.syncing,
@@ -490,6 +603,7 @@ impl DaemonController {
                         quota_usage: meta.as_ref().map(|m| m.quota_usage).unwrap_or(0),
                         pending_uploads,
                         open_conflicts,
+                        pending_deletions,
                         cached_bytes: cache_stats.total_bytes,
                     });
                 }
@@ -661,6 +775,200 @@ impl DaemonController {
                 }
                 Ok(IpcResponse::Ok)
             }
+            IpcRequest::MoveMount {
+                account_id,
+                new_mount_point,
+            } => {
+                self.move_mount(account_id.as_deref(), PathBuf::from(new_mount_point))
+                    .await?;
+                Ok(IpcResponse::Ok)
+            }
+            IpcRequest::PendingDeletions { account_id } => {
+                let mut deletions = Vec::new();
+                for rt in self.resolve_targets(account_id.as_deref())? {
+                    deletions.extend(rt.store.list_pending_deletions()?);
+                }
+                Ok(IpcResponse::PendingDeletions { deletions })
+            }
+            IpcRequest::ResolveDeletion {
+                account_id,
+                deletion_id,
+                action,
+            } => {
+                let rt = self.resolve_one(account_id.as_deref())?;
+                rt.engine
+                    .resolve_pending_deletion(deletion_id, action)
+                    .await?;
+                Ok(IpcResponse::Ok)
+            }
         }
     }
+}
+
+fn expand_tilde_path(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix("~/") {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    } else if s == "~" {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home);
+        }
+    }
+    path.to_path_buf()
+}
+
+/// Scans an **unmounted** mount point directory for real files/folders created while
+/// `drivevfsd` was stopped, stages them into the local dirty cache, enqueues upload jobs,
+/// and removes the ingested entries so FUSE can mount cleanly onto an empty directory.
+pub async fn ingest_offline_mount_files(rt: &AccountRuntime) -> CoreResult<usize> {
+    let root_dir = rt.mount_point();
+    if !root_dir.exists() || !root_dir.is_dir() {
+        return Ok(0);
+    }
+    let mut dirs = Vec::new();
+    let mut files = Vec::new();
+    collect_offline_entries(&root_dir, &root_dir, &mut dirs, &mut files)?;
+    if dirs.is_empty() && files.is_empty() {
+        return Ok(0);
+    }
+
+    dirs.sort_by_key(|p| p.components().count());
+    for rel_dir in &dirs {
+        let _ = ensure_store_folder(&rt.store, rel_dir)?;
+    }
+
+    let now = Utc::now().timestamp();
+    let mut ingested = 0usize;
+    for rel_file in &files {
+        let abs_path = root_dir.join(rel_file);
+        let Some(name) = rel_file.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let parent_inode = match rel_file.parent() {
+            Some(p) if !p.as_os_str().is_empty() => ensure_store_folder(&rt.store, p)?,
+            _ => ROOT_INODE,
+        };
+        let existing = rt.store.lookup_child(parent_inode, name)?;
+        let node = if let Some(ex) = existing {
+            if ex.kind != NodeKind::File || ex.read_only {
+                continue;
+            }
+            ex
+        } else {
+            rt.store
+                .create_local_node(parent_inode, name, NodeKind::File, "application/octet-stream")?
+        };
+
+        let staging = rt.cache.dirty_staging_path(node.inode, node.generation);
+        if let Some(parent) = staging.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::copy(&abs_path, &staging)?;
+        let (size, md5_hex, staging_path) = rt.cache.finalize_dirty(node.inode)?;
+        let mtime = std::fs::metadata(&abs_path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(now);
+        rt.store
+            .mark_dirty(node.inode, size, mtime, Some(&md5_hex))?;
+        rt.store.cancel_content_uploads_for_inode(node.inode)?;
+
+        let (op_kind, payload) = if node.is_local_only_id() {
+            (
+                UploadOpKind::CreateFile,
+                json!({
+                    "parent_inode": parent_inode,
+                    "name": node.name,
+                    "mime_type": node.mime_type,
+                    "total_size": size,
+                    "staging_path": staging_path.to_string_lossy(),
+                    "local_md5": md5_hex,
+                    "mtime": mtime,
+                }),
+            )
+        } else {
+            (
+                UploadOpKind::UpdateContent,
+                json!({
+                    "remote_id": node.remote_id,
+                    "name": node.name,
+                    "mime_type": node.mime_type,
+                    "total_size": size,
+                    "staging_path": staging_path.to_string_lossy(),
+                    "local_md5": md5_hex,
+                    "mtime": mtime,
+                    "base_revision_id": node.revision_id,
+                    "base_md5": node.md5,
+                }),
+            )
+        };
+        rt.store
+            .enqueue_upload(node.inode, op_kind, &payload.to_string())?;
+        let _ = std::fs::remove_file(&abs_path);
+        ingested += 1;
+    }
+
+    for rel_dir in dirs.into_iter().rev() {
+        let _ = std::fs::remove_dir(root_dir.join(rel_dir));
+    }
+    if ingested > 0 {
+        rt.sync_notify.notify_one();
+    }
+    Ok(ingested)
+}
+
+fn collect_offline_entries(
+    base: &Path,
+    dir: &Path,
+    out_dirs: &mut Vec<PathBuf>,
+    out_files: &mut Vec<PathBuf>,
+) -> CoreResult<()> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let ftype = entry.file_type()?;
+        if ftype.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(rel) = path.strip_prefix(base) else {
+            continue;
+        };
+        if ftype.is_dir() {
+            out_dirs.push(rel.to_path_buf());
+            collect_offline_entries(base, &path, out_dirs, out_files)?;
+        } else if ftype.is_file() {
+            out_files.push(rel.to_path_buf());
+        }
+    }
+    Ok(())
+}
+
+fn ensure_store_folder(store: &Store, rel_dir: &Path) -> CoreResult<u64> {
+    let mut parent = ROOT_INODE;
+    for comp in rel_dir.components() {
+        let Some(name) = comp.as_os_str().to_str() else {
+            continue;
+        };
+        if let Some(existing) = store.lookup_child(parent, name)? {
+            parent = existing.inode;
+        } else {
+            let folder = store.create_local_node(
+                parent,
+                name,
+                NodeKind::Folder,
+                "application/vnd.google-apps.folder",
+            )?;
+            let payload = json!({
+                "parent_inode": parent,
+                "name": folder.name,
+            });
+            store.enqueue_upload(folder.inode, UploadOpKind::CreateFolder, &payload.to_string())?;
+            parent = folder.inode;
+        }
+    }
+    Ok(parent)
 }

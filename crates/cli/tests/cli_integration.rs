@@ -69,6 +69,7 @@ async fn cli_commands_drive_live_daemon() {
             include_shared_with_me: true,
             read_only: false,
             use_file_keyring: false,
+            confirm_deletions: true,
         }],
     };
     cfg.save(&cfg_path).unwrap();

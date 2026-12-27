@@ -108,6 +108,8 @@ async fn run_tray_loop(
                         IpcEvent::StatusChanged { .. }
                         | IpcEvent::ConflictDetected(_)
                         | IpcEvent::ConflictResolved { .. }
+                        | IpcEvent::DeletionPending(_)
+                        | IpcEvent::DeletionResolved { .. }
                         | IpcEvent::AccountsChanged => {
                             refresh_tray_status(&handle, &client).await;
                         }

@@ -19,7 +19,7 @@ use tokio::sync::{Mutex, Notify};
 use drivevfs_cache::BlockCache;
 use drivevfs_core::error::CoreError;
 use drivevfs_core::gdoc::render_gdoc_desktop_stub;
-use drivevfs_core::model::{CacheInvalidation, NodeKind, ROOT_INODE};
+use drivevfs_core::model::{CacheInvalidation, NodeKind, PendingDeletionRecord, ROOT_INODE};
 use drivevfs_store::{NodeRow, Store, UploadOpKind};
 
 use crate::attr::{node_to_file_attr, node_to_fuse_file_type, DEFAULT_TTL};
@@ -34,6 +34,8 @@ struct OpenHandle {
     base_md5: Option<String>,
 }
 
+type DeletionCallback = Arc<dyn Fn(PendingDeletionRecord) + Send + Sync>;
+
 #[derive(Clone)]
 pub struct DriveFs {
     store: Store,
@@ -45,6 +47,8 @@ pub struct DriveFs {
     handles: Arc<Mutex<HashMap<u64, OpenHandle>>>,
     next_fh: Arc<AtomicU64>,
     kernel_notify: Arc<std::sync::Mutex<Option<fuse3::notify::Notify>>>,
+    confirm_deletions: bool,
+    on_deletion_pending: Option<DeletionCallback>,
 }
 
 impl DriveFs {
@@ -66,7 +70,19 @@ impl DriveFs {
             handles: Arc::new(Mutex::new(HashMap::new())),
             next_fh: Arc::new(AtomicU64::new(1)),
             kernel_notify: Arc::new(std::sync::Mutex::new(None)),
+            confirm_deletions: true,
+            on_deletion_pending: None,
         }
+    }
+
+    pub fn with_confirm_deletions(mut self, confirm: bool) -> Self {
+        self.confirm_deletions = confirm;
+        self
+    }
+
+    pub fn with_deletion_callback(mut self, cb: DeletionCallback) -> Self {
+        self.on_deletion_pending = Some(cb);
+        self
     }
 
     pub async fn invalidate_kernel(&self, ev: CacheInvalidation) {
@@ -787,6 +803,10 @@ impl Filesystem for DriveFs {
             return Err(Errno::from(libc::EACCES));
         }
 
+        let local_path = self
+            .store
+            .inode_to_path(target.inode)
+            .unwrap_or_else(|_| format!("/{}", target.display_name));
         self.store
             .cancel_uploads_for_inode(target.inode)
             .map_err(Self::map_err)?;
@@ -795,11 +815,29 @@ impl Filesystem for DriveFs {
             .map_err(Self::map_err)?;
         self.cache.remove_dirty_staging(target.inode, target.generation);
         if !target.is_local_only_id() {
-            let payload = json!({ "remote_id": target.remote_id });
-            self.store
-                .enqueue_upload(target.inode, UploadOpKind::Trash, &payload.to_string())
-                .map_err(Self::map_err)?;
-            self.sync_notify.notify_one();
+            if self.confirm_deletions {
+                let del_id = self
+                    .store
+                    .insert_pending_deletion(
+                        target.inode,
+                        &target.remote_id,
+                        &local_path,
+                        target.kind,
+                        target.size,
+                    )
+                    .map_err(Self::map_err)?;
+                if let Some(ref cb) = self.on_deletion_pending {
+                    if let Ok(Some(rec)) = self.store.get_pending_deletion(del_id) {
+                        cb(rec);
+                    }
+                }
+            } else {
+                let payload = json!({ "remote_id": target.remote_id });
+                self.store
+                    .enqueue_upload(target.inode, UploadOpKind::Trash, &payload.to_string())
+                    .map_err(Self::map_err)?;
+                self.sync_notify.notify_one();
+            }
         }
         Ok(())
     }
@@ -828,6 +866,10 @@ impl Filesystem for DriveFs {
             return Err(Errno::from(libc::ENOTEMPTY));
         }
 
+        let local_path = self
+            .store
+            .inode_to_path(target.inode)
+            .unwrap_or_else(|_| format!("/{}", target.display_name));
         self.store
             .cancel_uploads_for_inode(target.inode)
             .map_err(Self::map_err)?;
@@ -835,11 +877,29 @@ impl Filesystem for DriveFs {
             .trash_local_node(target.inode)
             .map_err(Self::map_err)?;
         if !target.is_local_only_id() {
-            let payload = json!({ "remote_id": target.remote_id });
-            self.store
-                .enqueue_upload(target.inode, UploadOpKind::Trash, &payload.to_string())
-                .map_err(Self::map_err)?;
-            self.sync_notify.notify_one();
+            if self.confirm_deletions {
+                let del_id = self
+                    .store
+                    .insert_pending_deletion(
+                        target.inode,
+                        &target.remote_id,
+                        &local_path,
+                        target.kind,
+                        target.size,
+                    )
+                    .map_err(Self::map_err)?;
+                if let Some(ref cb) = self.on_deletion_pending {
+                    if let Ok(Some(rec)) = self.store.get_pending_deletion(del_id) {
+                        cb(rec);
+                    }
+                }
+            } else {
+                let payload = json!({ "remote_id": target.remote_id });
+                self.store
+                    .enqueue_upload(target.inode, UploadOpKind::Trash, &payload.to_string())
+                    .map_err(Self::map_err)?;
+                self.sync_notify.notify_one();
+            }
         }
         Ok(())
     }

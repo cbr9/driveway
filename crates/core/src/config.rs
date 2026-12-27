@@ -35,6 +35,8 @@ pub struct AccountConfig {
     pub read_only: bool,
     #[serde(default)]
     pub use_file_keyring: bool,
+    #[serde(default = "default_true")]
+    pub confirm_deletions: bool,
 }
 
 fn default_api_base_url() -> String {
@@ -236,6 +238,7 @@ mod tests {
             include_shared_with_me: true,
             read_only: false,
             use_file_keyring: false,
+            confirm_deletions: true,
         });
 
         cfg.save(&path).unwrap();

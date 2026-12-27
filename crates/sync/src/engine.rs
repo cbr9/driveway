@@ -15,8 +15,8 @@ use drivevfs_cache::BlockCache;
 use drivevfs_core::error::{CoreError, CoreResult};
 use drivevfs_core::model::{
     CacheInvalidation, ChangeEvent, ConflictResolution, ConflictStatus, LocalState, NodeKind,
-    RemoteNode, ResumableUploadInit, TransferDirection, TransferState, TransferStatus,
-    UploadChunkResult, UploadSession, ROOT_INODE,
+    PendingDeletionAction, PendingDeletionStatus, RemoteNode, ResumableUploadInit,
+    TransferDirection, TransferState, TransferStatus, UploadChunkResult, UploadSession, ROOT_INODE,
 };
 use drivevfs_gdrive::GDriveClient;
 use drivevfs_store::{ConflictCandidate, Store, UploadJob, UploadOpKind};
@@ -750,6 +750,50 @@ impl SyncEngine {
                 self.tracker
                     .emit_conflict_resolved(conflict_id, ConflictStatus::ResolvedKeepBoth);
                 self.sync_notify.notify_one();
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn resolve_pending_deletion(
+        &self,
+        deletion_id: i64,
+        action: PendingDeletionAction,
+    ) -> CoreResult<()> {
+        let rec = self
+            .store
+            .get_pending_deletion(deletion_id)?
+            .ok_or_else(|| CoreError::NotFound(format!("pending deletion {deletion_id}")))?;
+        match action {
+            PendingDeletionAction::ConfirmDelete => {
+                let payload = json!({ "remote_id": rec.remote_id });
+                self.store
+                    .enqueue_upload(rec.inode, UploadOpKind::Trash, &payload.to_string())?;
+                self.store.update_pending_deletion_status(
+                    deletion_id,
+                    PendingDeletionStatus::ConfirmedDelete,
+                )?;
+                self.sync_notify.notify_one();
+                self.tracker.emit_deletion_resolved(deletion_id, false);
+            }
+            PendingDeletionAction::Restore => {
+                let restored = self.store.restore_trashed_node(rec.inode)?;
+                self.store.update_pending_deletion_status(
+                    deletion_id,
+                    PendingDeletionStatus::Restored,
+                )?;
+                if let Some(node) = restored {
+                    if let Some(parent) = node.parent_inode {
+                        self.emit_invalidation(CacheInvalidation::Entry {
+                            parent,
+                            name: node.display_name,
+                        });
+                    }
+                    if node.pinned && node.kind == NodeKind::File {
+                        let _ = self.hydrate_pinned(&[node.inode]).await;
+                    }
+                }
+                self.tracker.emit_deletion_resolved(deletion_id, true);
             }
         }
         Ok(())

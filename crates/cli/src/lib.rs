@@ -7,7 +7,7 @@ use drivevfs_core::config::{
     default_config_path, AccountConfig, Config, DEFAULT_API_BASE_URL, DEFAULT_OAUTH_BASE_URL,
 };
 use drivevfs_core::credentials::{CredentialStore, FileCredentialStore};
-use drivevfs_core::model::ConflictResolution;
+use drivevfs_core::model::{ConflictResolution, PendingDeletionAction};
 use drivevfs_ipc::IpcClient;
 use drivevfs_gdrive::{
     build_http_client_for_url, run_pkce_loopback_login, KeyringCredentialStore,
@@ -104,6 +104,35 @@ pub enum Command {
         #[arg(long)]
         account: Option<String>,
     },
+    #[command(alias = "move-mount")]
+    MoveFolder {
+        new_path: PathBuf,
+        #[arg(long)]
+        account: Option<String>,
+    },
+    Deletions {
+        #[arg(long)]
+        account: Option<String>,
+    },
+    ConfirmDelete {
+        id: Option<i64>,
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        account: Option<String>,
+    },
+    RestoreDeleted {
+        id: Option<i64>,
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        account: Option<String>,
+    },
+    Open {
+        path: String,
+        #[arg(long)]
+        account: Option<String>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -195,6 +224,7 @@ pub async fn run_cli(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
                 include_shared_with_me: true,
                 read_only: false,
                 use_file_keyring: file_keyring,
+                confirm_deletions: true,
             });
             cfg.save(&cfg_path)?;
             let _ = client.reload_config().await;
@@ -393,7 +423,134 @@ pub async fn run_cli(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
             client.set_paused(account, false).await?;
             Ok("Sync resumed.".into())
         }
+        Command::MoveFolder { new_path, account } => {
+            let new_str = new_path.to_string_lossy().into_owned();
+            if client.move_mount(account.clone(), new_str.clone()).await.is_ok() {
+                return Ok(format!("Moved Google Drive folder to {new_str}"));
+            }
+            // Daemon offline: relocate config and any plain offline directory contents directly.
+            let target_acc = if let Some(ref id) = account {
+                cfg.accounts
+                    .iter_mut()
+                    .find(|a| &a.id == id)
+                    .ok_or_else(|| format!("unknown account '{id}'"))?
+            } else {
+                cfg.accounts
+                    .first_mut()
+                    .ok_or("no accounts configured")?
+            };
+            let old_mount = target_acc.mount_point.clone();
+            std::fs::create_dir_all(&new_path)?;
+            if old_mount.exists() && old_mount != new_path {
+                copy_plain_dir_into(&old_mount, &new_path)?;
+                let _ = std::fs::remove_dir(&old_mount);
+            }
+            target_acc.mount_point = new_path.clone();
+            cfg.save(&cfg_path)?;
+            Ok(format!(
+                "Updated Google Drive folder in config to {}",
+                new_path.display()
+            ))
+        }
+        Command::Deletions { account } => {
+            let deletions = client.pending_deletions(account).await?;
+            if cli.json {
+                return Ok(serde_json::to_string_pretty(&deletions)?);
+            }
+            if deletions.is_empty() {
+                return Ok("No pending deletions.".into());
+            }
+            let mut out = String::new();
+            for d in deletions {
+                out.push_str(&format!(
+                    "#{} {:?} {:>10}B {}\n",
+                    d.id, d.kind, d.size, d.local_path
+                ));
+            }
+            Ok(out.trim_end().to_string())
+        }
+        Command::ConfirmDelete { id, all, account } => {
+            let ids = collect_deletion_ids(&client, account.clone(), id, all).await?;
+            for del_id in &ids {
+                client
+                    .resolve_deletion(account.clone(), *del_id, PendingDeletionAction::ConfirmDelete)
+                    .await?;
+            }
+            Ok(format!("Confirmed deletion for {} item(s).", ids.len()))
+        }
+        Command::RestoreDeleted { id, all, account } => {
+            let ids = collect_deletion_ids(&client, account.clone(), id, all).await?;
+            for del_id in &ids {
+                client
+                    .resolve_deletion(account.clone(), *del_id, PendingDeletionAction::Restore)
+                    .await?;
+            }
+            Ok(format!("Restored {} item(s).", ids.len()))
+        }
+        Command::Open { path, account } => {
+            let norm = if path.starts_with('/') {
+                path
+            } else {
+                format!("/{path}")
+            };
+            let trimmed = norm.trim_end_matches('/');
+            let (parent, name) = match trimmed.rfind('/') {
+                Some(0) => ("/".to_string(), &trimmed[1..]),
+                Some(i) => (trimmed[..i].to_string(), &trimmed[i + 1..]),
+                None => ("/".to_string(), trimmed),
+            };
+            let entries = client.list_dir(account, parent).await?;
+            let entry = entries
+                .into_iter()
+                .find(|e| e.name == name)
+                .ok_or_else(|| format!("path not found: {norm}"))?;
+            let url = entry
+                .web_view_link
+                .ok_or_else(|| format!("no Google Drive link available for {norm}"))?;
+            std::process::Command::new("xdg-open").arg(&url).spawn()?;
+            Ok(format!("Opened {url}"))
+        }
     }
+}
+
+async fn collect_deletion_ids(
+    client: &IpcClient,
+    account: Option<String>,
+    id: Option<i64>,
+    all: bool,
+) -> Result<Vec<i64>, Box<dyn std::error::Error>> {
+    if all {
+        Ok(client
+            .pending_deletions(account)
+            .await?
+            .into_iter()
+            .map(|d| d.id)
+            .collect())
+    } else if let Some(single) = id {
+        Ok(vec![single])
+    } else {
+        Err("specify a deletion ID or --all".into())
+    }
+}
+
+fn copy_plain_dir_into(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let ftype = entry.file_type()?;
+        if ftype.is_symlink() {
+            continue;
+        }
+        let target = dst.join(entry.file_name());
+        if ftype.is_dir() {
+            std::fs::create_dir_all(&target)?;
+            copy_plain_dir_into(&entry.path(), &target)?;
+            let _ = std::fs::remove_dir(entry.path());
+        } else if ftype.is_file() && std::fs::rename(entry.path(), &target).is_err() {
+            std::fs::copy(entry.path(), &target)?;
+            std::fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
 }
 
 fn dirs_home() -> PathBuf {

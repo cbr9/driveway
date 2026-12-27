@@ -5,7 +5,10 @@ use tokio::net::UnixStream;
 use tokio::sync::mpsc;
 
 use drivevfs_core::error::{CoreError, CoreResult};
-use drivevfs_core::model::{ConflictRecord, ConflictResolution, TransferStatus};
+use drivevfs_core::model::{
+    ConflictRecord, ConflictResolution, PendingDeletionAction, PendingDeletionRecord,
+    TransferStatus,
+};
 
 use crate::protocol::{
     AccountStatus, CacheStatsReport, IpcEvent, IpcRequest, IpcResponse, NodeSummary, PruneResult,
@@ -214,6 +217,58 @@ impl IpcClient {
             IpcResponse::Ok => Ok(()),
             IpcResponse::Error { message } => Err(CoreError::Other(message)),
             other => Err(CoreError::Other(format!("unexpected reload_config reply: {other:?}"))),
+        }
+    }
+
+    pub async fn move_mount(
+        &self,
+        account_id: Option<String>,
+        new_mount_point: String,
+    ) -> CoreResult<()> {
+        match self
+            .request(&IpcRequest::MoveMount {
+                account_id,
+                new_mount_point,
+            })
+            .await?
+        {
+            IpcResponse::Ok => Ok(()),
+            IpcResponse::Error { message } => Err(CoreError::Other(message)),
+            other => Err(CoreError::Other(format!("unexpected move_mount reply: {other:?}"))),
+        }
+    }
+
+    pub async fn pending_deletions(
+        &self,
+        account_id: Option<String>,
+    ) -> CoreResult<Vec<PendingDeletionRecord>> {
+        match self
+            .request(&IpcRequest::PendingDeletions { account_id })
+            .await?
+        {
+            IpcResponse::PendingDeletions { deletions } => Ok(deletions),
+            IpcResponse::Error { message } => Err(CoreError::Other(message)),
+            other => Err(CoreError::Other(format!("unexpected pending_deletions reply: {other:?}"))),
+        }
+    }
+
+    pub async fn resolve_deletion(
+        &self,
+        account_id: Option<String>,
+        deletion_id: i64,
+        action: PendingDeletionAction,
+    ) -> CoreResult<()> {
+        match self
+            .request(&IpcRequest::ResolveDeletion {
+                account_id,
+                deletion_id,
+                action,
+            })
+            .await?
+        {
+            IpcResponse::Ok => Ok(()),
+            IpcResponse::Error { message } => Err(CoreError::Other(message)),
+            other => Err(CoreError::Other(format!("unexpected resolve_deletion reply: {other:?}"))),
         }
     }
 

@@ -30,6 +30,7 @@ impl DaemonService for FakeDaemon {
                     quota_usage: 250,
                     pending_uploads: 0,
                     open_conflicts: 0,
+                    pending_deletions: 0,
                     cached_bytes: 128,
                 }],
             },
@@ -149,6 +150,28 @@ fn wire_format_contract_matches_external_clients() {
             vec!["account_id"],
         ),
         (IpcRequest::ReloadConfig, "reload_config", vec![]),
+        (
+            IpcRequest::MoveMount {
+                account_id: Some("personal".into()),
+                new_mount_point: "/home/u/Drive".into(),
+            },
+            "move_mount",
+            vec!["account_id", "new_mount_point"],
+        ),
+        (
+            IpcRequest::PendingDeletions { account_id: None },
+            "pending_deletions",
+            vec!["account_id"],
+        ),
+        (
+            IpcRequest::ResolveDeletion {
+                account_id: None,
+                deletion_id: 5,
+                action: drivevfs_core::model::PendingDeletionAction::Restore,
+            },
+            "resolve_deletion",
+            vec!["account_id", "deletion_id", "action"],
+        ),
     ];
 
     for (req, expected_op, expected_keys) in reqs {
