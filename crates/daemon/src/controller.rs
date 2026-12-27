@@ -19,7 +19,10 @@ use driveway_core::config::{
 };
 use driveway_core::credentials::{CredentialStore, FileCredentialStore};
 use driveway_core::error::{CoreError, CoreResult};
+use driveway_core::ignore::{default_backup_excludes, is_excluded};
+use driveway_core::mime::{drive_web_url, infer_mime_type};
 use driveway_core::model::{NodeKind, ROOT_INODE};
+use driveway_core::throttle::BandwidthLimiter;
 use driveway_gdrive::{
     build_http_client_for_url, GDriveClient, KeyringCredentialStore, RetryPolicy, TokenManager,
 };
@@ -27,7 +30,7 @@ use driveway_ipc::{
     AccountStatus, BackupFolderStatus, CacheStatsReport, DaemonService, IpcEvent, IpcRequest,
     IpcResponse, NodeSummary, PruneResult,
 };
-use driveway_store::{BackupFileRow, Store, UploadOpKind};
+use driveway_store::{BackupFileRow, NodeRow, Store, UploadOpKind};
 use driveway_sync::{SyncEngine, SyncEvent, TransferTracker};
 use driveway_vfs::{cleanup_stale_mount, mount_unprivileged, DriveFs};
 
@@ -37,11 +40,11 @@ pub struct AccountRuntime {
     pub account_id: String,
     mount_point: RwLock<PathBuf>,
     pub read_only: bool,
-    pub confirm_deletions: bool,
-    pub poll_interval_secs: u64,
+    confirm_deletions: Arc<AtomicBool>,
     backup_folders: RwLock<Vec<BackupFolderConfig>>,
     backup_meta: RwLock<BackupMetaMap>,
     backup_scan_lock: Mutex<()>,
+    backup_watch_reload: Arc<Notify>,
     pub store: Store,
     pub cache: Arc<BlockCache>,
     pub engine: Arc<SyncEngine>,
@@ -66,6 +69,16 @@ impl AccountRuntime {
 
     pub fn set_backup_folders(&self, list: Vec<BackupFolderConfig>) {
         *self.backup_folders.write().unwrap() = list;
+        self.backup_watch_reload.notify_one();
+    }
+
+    pub fn confirm_deletions(&self) -> bool {
+        self.confirm_deletions.load(Ordering::Relaxed)
+    }
+
+    pub fn set_confirm_deletions(&self, confirm: bool) {
+        self.confirm_deletions.store(confirm, Ordering::Relaxed);
+        self.fs.set_confirm_deletions(confirm);
     }
 
     fn backup_status(&self, cfg: &BackupFolderConfig) -> BackupFolderStatus {
@@ -87,6 +100,7 @@ impl AccountRuntime {
             tracked_files,
             last_scan_at,
             last_error,
+            excludes: cfg.excludes.clone(),
         }
     }
 }
@@ -320,12 +334,24 @@ impl DaemonController {
         Ok(new_path)
     }
 
-    pub fn run_all_background(&self, cancel: CancellationToken) {
+    pub fn run_all_background(self: &Arc<Self>, cancel: CancellationToken) {
         *self.background_cancel.lock().unwrap() = Some(cancel.clone());
         let targets = self.resolve_targets(None).unwrap_or_default();
         for rt in targets {
             spawn_account_background(&rt, &cancel);
         }
+        let ctrl = self.clone();
+        crate::system_events::spawn_system_wake_listener(cancel, move |reason| {
+            info!(reason, "waking sync and uploads after system event");
+            if let Ok(list) = ctrl.resolve_targets(None) {
+                for rt in list {
+                    if !rt.engine.tracker().is_paused() {
+                        rt.engine.wake_poll();
+                        rt.sync_notify.notify_one();
+                    }
+                }
+            }
+        });
     }
 
     pub async fn reload_config(&self) -> CoreResult<()> {
@@ -454,6 +480,7 @@ impl DaemonController {
         raw_local_path: PathBuf,
         remote_path: Option<String>,
         mirror_deletions: bool,
+        excludes: Option<Vec<String>>,
     ) -> CoreResult<BackupFolderStatus> {
         let rt = self.resolve_one(account_id)?;
         let expanded = expand_tilde_path(&raw_local_path);
@@ -495,7 +522,7 @@ impl DaemonController {
             remote_path: norm_remote,
             enabled: true,
             mirror_deletions,
-            excludes: driveway_core::ignore::default_backup_excludes(),
+            excludes: excludes.unwrap_or_else(default_backup_excludes),
         };
         list.push(cfg_entry.clone());
         rt.set_backup_folders(list.clone());
@@ -512,6 +539,36 @@ impl DaemonController {
         });
 
         Ok(status)
+    }
+
+    pub fn update_backup(
+        &self,
+        account_id: Option<&str>,
+        backup_id: &str,
+        remote_path: Option<String>,
+        mirror_deletions: Option<bool>,
+        excludes: Option<Vec<String>>,
+    ) -> CoreResult<BackupFolderStatus> {
+        let rt = self.resolve_one(account_id)?;
+        let mut list = rt.backup_folders();
+        let entry = list
+            .iter_mut()
+            .find(|b| b.id == backup_id)
+            .ok_or_else(|| CoreError::NotFound(format!("unknown backup '{backup_id}'")))?;
+        if let Some(rp) = remote_path.filter(|s| !s.trim().is_empty()) {
+            entry.remote_path = normalize_remote_path(&rp);
+        }
+        if let Some(md) = mirror_deletions {
+            entry.mirror_deletions = md;
+        }
+        if let Some(ex) = excludes {
+            entry.excludes = ex;
+        }
+        let updated = entry.clone();
+        rt.set_backup_folders(list.clone());
+        self.persist_account_backups(&rt.account_id, list)?;
+        let _ = self.events.send(IpcEvent::BackupsChanged);
+        Ok(rt.backup_status(&updated))
     }
 
     pub fn remove_backup(&self, account_id: Option<&str>, backup_id: &str) -> CoreResult<()> {
@@ -586,13 +643,31 @@ fn spawn_account_background(rt: &Arc<AccountRuntime>, global_cancel: &Cancellati
             _ = rt_tok.cancelled() => {}
         }
     });
+    let rt_watch = rt.clone();
+    crate::watcher::spawn_backup_watcher(
+        move || rt_watch.backup_folders(),
+        rt.backup_watch_reload.clone(),
+        rt.cancel.clone(),
+        {
+            let rt_cb = rt.clone();
+            move || {
+                let r = rt_cb.clone();
+                tokio::spawn(async move {
+                    if !r.engine.tracker().is_paused() {
+                        if let Err(e) = scan_account_backups(&r).await {
+                            warn!(account = %r.account_id, error = %e, "inotify backup scan failed");
+                        }
+                    }
+                });
+            }
+        },
+    );
+    // Low-frequency safety fallback in case an inotify watch hit ENOSPC or missed an edge case.
     let rt_backup = rt.clone();
     let cancel_backup = rt.cancel.clone();
-    let interval_secs = rt.poll_interval_secs.max(1);
     tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
+        let mut ticker = tokio::time::interval(Duration::from_secs(300));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        // Skip the immediate startup tick; initial scan runs on demand or after one interval.
         ticker.tick().await;
         loop {
             tokio::select! {
@@ -653,28 +728,41 @@ fn build_account_runtime(
         tokens,
         retry_policy,
     ));
-    let cache = Arc::new(BlockCache::new(
-        cache_dir,
-        cfg.chunk_size_bytes,
-        cfg.cache_high_watermark_bytes,
-        cfg.cache_low_watermark_bytes,
-        store.clone(),
-        client.clone(),
-    )?);
+    let dl_limiter = Arc::new(BandwidthLimiter::new(
+        cfg.max_download_kbps.saturating_mul(1024),
+    ));
+    let up_limiter = Arc::new(BandwidthLimiter::new(
+        cfg.max_upload_kbps.saturating_mul(1024),
+    ));
+    let cache = Arc::new(
+        BlockCache::new(
+            cache_dir,
+            cfg.chunk_size_bytes,
+            cfg.cache_high_watermark_bytes,
+            cfg.cache_low_watermark_bytes,
+            store.clone(),
+            client.clone(),
+        )?
+        .with_download_limiter(dl_limiter),
+    );
     let sync_notify = Arc::new(Notify::new());
     let tracker = Arc::new(TransferTracker::new(acc.id.clone()));
-    let engine = Arc::new(SyncEngine::new(
-        acc.id.clone(),
-        acc.include_shared_drives,
-        acc.include_shared_with_me,
-        cfg.upload_chunk_bytes,
-        Duration::from_secs(cfg.poll_interval_secs.max(1)),
-        store.clone(),
-        cache.clone(),
-        client,
-        sync_notify.clone(),
-        tracker.clone(),
-    ));
+    let engine = Arc::new(
+        SyncEngine::new(
+            acc.id.clone(),
+            acc.include_shared_drives,
+            acc.include_shared_with_me,
+            cfg.upload_chunk_bytes,
+            Duration::from_secs(cfg.poll_interval_secs.max(1)),
+            store.clone(),
+            cache.clone(),
+            client,
+            sync_notify.clone(),
+            tracker.clone(),
+        )
+        .with_upload_concurrency(cfg.upload_concurrency)
+        .with_upload_limiter(up_limiter),
+    );
     let tracker_for_fs = tracker;
     let fs = DriveFs::new(
         store.clone(),
@@ -709,11 +797,11 @@ fn build_account_runtime(
         account_id: acc.id.clone(),
         mount_point: RwLock::new(acc.mount_point.clone()),
         read_only: acc.read_only,
-        confirm_deletions: acc.confirm_deletions,
-        poll_interval_secs: cfg.poll_interval_secs,
+        confirm_deletions: Arc::new(AtomicBool::new(acc.confirm_deletions)),
         backup_folders: RwLock::new(acc.backup_folders.clone()),
         backup_meta: RwLock::new(HashMap::new()),
         backup_scan_lock: Mutex::new(()),
+        backup_watch_reload: Arc::new(Notify::new()),
         store,
         cache,
         engine,
@@ -735,6 +823,7 @@ fn bridge_events(mut rx: broadcast::Receiver<SyncEvent>, tx: broadcast::Sender<I
                             online: s.online,
                             paused: s.paused,
                             syncing: s.syncing,
+                            auth_required: s.auth_required,
                         },
                         SyncEvent::TransferUpdated(t) => IpcEvent::TransferUpdated(t),
                         SyncEvent::TransferRemoved { id } => IpcEvent::TransferRemoved { id },
@@ -801,6 +890,7 @@ impl DaemonController {
                         online: st.online,
                         paused: st.paused,
                         syncing: st.syncing,
+                        auth_required: st.auth_required,
                         last_sync_at: st.last_sync_at,
                         last_error: st.last_error,
                         quota_limit: meta.as_ref().and_then(|m| m.quota_limit),
@@ -809,6 +899,12 @@ impl DaemonController {
                         open_conflicts,
                         pending_deletions,
                         cached_bytes: cache_stats.total_bytes,
+                        confirm_deletions: rt.confirm_deletions(),
+                        include_shared_drives: rt.engine.include_shared_drives(),
+                        include_shared_with_me: rt.engine.include_shared_with_me(),
+                        poll_interval_secs: rt.engine.poll_interval_secs(),
+                        max_upload_kbps: rt.engine.upload_limit_kbps(),
+                        max_download_kbps: rt.cache.download_limit_kbps(),
                     });
                 }
                 Ok(IpcResponse::Status { accounts })
@@ -822,22 +918,20 @@ impl DaemonController {
                 let children = rt.store.list_children(dir.inode)?;
                 let mut entries = Vec::with_capacity(children.len());
                 for c in children {
-                    let full_path = rt.store.inode_to_path(c.inode)?;
-                    let fallback_link = (!c.is_local_only_id() && c.kind != NodeKind::VirtualFolder)
-                        .then(|| format!("https://drive.google.com/open?id={}", c.remote_id));
-                    entries.push(NodeSummary {
-                        inode: c.inode,
-                        name: c.display_name,
-                        path: full_path,
-                        kind: c.kind,
-                        size: c.size,
-                        local_state: c.local_state,
-                        pinned: c.pinned,
-                        dirty: c.dirty,
-                        read_only: c.read_only,
-                        web_view_link: c.web_view_link.or(fallback_link),
-                        mtime: c.mtime,
-                    });
+                    entries.push(node_to_summary(&rt.store, c)?);
+                }
+                Ok(IpcResponse::DirListing { entries })
+            }
+            IpcRequest::Search {
+                account_id,
+                query,
+                limit,
+            } => {
+                let rt = self.resolve_one(account_id.as_deref())?;
+                let matches = rt.store.search_nodes(&query, limit.unwrap_or(50))?;
+                let mut entries = Vec::with_capacity(matches.len());
+                for c in matches {
+                    entries.push(node_to_summary(&rt.store, c)?);
                 }
                 Ok(IpcResponse::DirListing { entries })
             }
@@ -1015,6 +1109,7 @@ impl DaemonController {
                 local_path,
                 remote_path,
                 mirror_deletions,
+                excludes,
             } => {
                 let backup = self
                     .add_backup(
@@ -1022,8 +1117,25 @@ impl DaemonController {
                         PathBuf::from(local_path),
                         remote_path,
                         mirror_deletions,
+                        excludes,
                     )
                     .await?;
+                Ok(IpcResponse::BackupAdded { backup })
+            }
+            IpcRequest::UpdateBackup {
+                account_id,
+                backup_id,
+                remote_path,
+                mirror_deletions,
+                excludes,
+            } => {
+                let backup = self.update_backup(
+                    account_id.as_deref(),
+                    &backup_id,
+                    remote_path,
+                    mirror_deletions,
+                    excludes,
+                )?;
                 Ok(IpcResponse::BackupAdded { backup })
             }
             IpcRequest::RemoveBackup {
@@ -1045,8 +1157,95 @@ impl DaemonController {
                 self.run_backups_now(account_id.as_deref()).await?;
                 Ok(IpcResponse::Ok)
             }
+            IpcRequest::UpdateAccountSettings {
+                account_id,
+                confirm_deletions,
+                include_shared_drives,
+                include_shared_with_me,
+                poll_interval_secs,
+                max_upload_kbps,
+                max_download_kbps,
+            } => {
+                let rt = self.resolve_one(account_id.as_deref())?;
+                if let Some(cd) = confirm_deletions {
+                    rt.set_confirm_deletions(cd);
+                }
+                if include_shared_drives.is_some() || include_shared_with_me.is_some() {
+                    let sd = include_shared_drives.unwrap_or_else(|| rt.engine.include_shared_drives());
+                    let swm = include_shared_with_me.unwrap_or_else(|| rt.engine.include_shared_with_me());
+                    rt.engine.set_shared_options(sd, swm);
+                }
+                if let Some(poll) = poll_interval_secs {
+                    rt.engine.set_poll_interval_secs(poll.max(5));
+                }
+                if let Some(up) = max_upload_kbps {
+                    rt.engine.set_upload_limit_kbps(up);
+                }
+                if let Some(dl) = max_download_kbps {
+                    rt.cache.set_download_limit_kbps(dl);
+                }
+
+                let updated_cfg = {
+                    let mut cfg = self.config.lock().unwrap();
+                    if let Some(poll) = poll_interval_secs {
+                        cfg.poll_interval_secs = poll.max(5);
+                    }
+                    if let Some(up) = max_upload_kbps {
+                        cfg.max_upload_kbps = up;
+                    }
+                    if let Some(dl) = max_download_kbps {
+                        cfg.max_download_kbps = dl;
+                    }
+                    if let Some(acc) = cfg.accounts.iter_mut().find(|a| a.id == rt.account_id) {
+                        if let Some(cd) = confirm_deletions {
+                            acc.confirm_deletions = cd;
+                        }
+                        if let Some(sd) = include_shared_drives {
+                            acc.include_shared_drives = sd;
+                        }
+                        if let Some(swm) = include_shared_with_me {
+                            acc.include_shared_with_me = swm;
+                        }
+                    }
+                    cfg.clone()
+                };
+                if let Some(ref path) = self.config_path {
+                    updated_cfg.save(path)?;
+                }
+                let _ = self.events.send(IpcEvent::AccountsChanged);
+                Ok(IpcResponse::Ok)
+            }
         }
     }
+}
+
+fn node_to_summary(store: &Store, c: NodeRow) -> CoreResult<NodeSummary> {
+    let full_path = store.inode_to_path(c.inode)?;
+    let cached_bytes = if c.kind == NodeKind::File {
+        store
+            .cached_bytes_for_inode(c.inode, c.generation)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let web_view_link = drive_web_url(c.kind, &c.remote_id, c.web_view_link.as_deref());
+    Ok(NodeSummary {
+        inode: c.inode,
+        name: c.display_name,
+        path: full_path,
+        kind: c.kind,
+        size: c.size,
+        local_state: c.local_state,
+        pinned: c.pinned,
+        dirty: c.dirty,
+        read_only: c.read_only,
+        web_view_link,
+        mtime: c.mtime,
+        remote_id: c.remote_id,
+        md5: c.md5,
+        revision_id: c.revision_id,
+        cached_bytes,
+    })
 }
 
 fn expand_tilde_path(path: &Path) -> PathBuf {
@@ -1102,7 +1301,7 @@ pub async fn ingest_offline_mount_files(rt: &AccountRuntime) -> CoreResult<usize
             ex
         } else {
             rt.store
-                .create_local_node(parent_inode, name, NodeKind::File, "application/octet-stream")?
+                .create_local_node(parent_inode, name, NodeKind::File, infer_mime_type(name))?
         };
 
         let staging = rt.cache.dirty_staging_path(node.inode, node.generation);
@@ -1277,7 +1476,7 @@ pub async fn scan_account_backups(rt: &Arc<AccountRuntime>) -> CoreResult<usize>
                     continue;
                 };
                 let rel_key = rel_path_key(&rel_file);
-                if rel_key.is_empty() {
+                if rel_key.is_empty() || is_excluded(&rel_key, false, &b.excludes) {
                     continue;
                 }
                 seen.insert(rel_key.clone());
@@ -1348,7 +1547,7 @@ pub async fn scan_account_backups(rt: &Arc<AccountRuntime>) -> CoreResult<usize>
                         parent_inode,
                         name,
                         NodeKind::File,
-                        "application/octet-stream",
+                        infer_mime_type(name),
                     )?
                 };
 
@@ -1423,7 +1622,7 @@ pub async fn scan_account_backups(rt: &Arc<AccountRuntime>) -> CoreResult<usize>
                                 rt_bg
                                     .cache
                                     .remove_dirty_staging(node.inode, node.generation);
-                                if rt_bg.confirm_deletions {
+                                if rt_bg.confirm_deletions() {
                                     let del_id = rt_bg.store.insert_pending_deletion(
                                         node.inode,
                                         &node.remote_id,

@@ -432,6 +432,7 @@ impl GuiState {
                     online,
                     paused,
                     syncing,
+                    auth_required,
                 } => {
                     self.connected = true;
                     if let Some(acc) = self.accounts.iter_mut().find(|a| a.account_id == *account_id)
@@ -439,6 +440,7 @@ impl GuiState {
                         acc.online = *online;
                         acc.paused = *paused;
                         acc.syncing = *syncing;
+                        acc.auth_required = *auth_required;
                     }
                 }
                 IpcEvent::TransferUpdated(tr) => {
@@ -537,6 +539,10 @@ mod tests {
             read_only: false,
             web_view_link: None,
             mtime: 0,
+            remote_id: name.into(),
+            md5: None,
+            revision_id: None,
+            cached_bytes: 0,
         }
     }
 
@@ -576,6 +582,7 @@ mod tests {
             online: true,
             paused: false,
             syncing: false,
+            auth_required: false,
             last_sync_at: Some(1),
             last_error: None,
             quota_limit: Some(1000),
@@ -584,6 +591,12 @@ mod tests {
             open_conflicts: 0,
             pending_deletions: 0,
             cached_bytes: 0,
+            confirm_deletions: true,
+            include_shared_drives: true,
+            include_shared_with_me: true,
+            poll_interval_secs: 15,
+            max_upload_kbps: 0,
+            max_download_kbps: 0,
         }])));
         assert!(st.connected);
         assert!(!st.banner_is_error);
@@ -675,6 +688,7 @@ mod tests {
             online: true,
             paused: false,
             syncing: false,
+            auth_required: false,
             last_sync_at: None,
             last_error: None,
             quota_limit: Some(1000),
@@ -683,6 +697,12 @@ mod tests {
             open_conflicts: 0,
             pending_deletions: 0,
             cached_bytes: 0,
+            confirm_deletions: true,
+            include_shared_drives: true,
+            include_shared_with_me: true,
+            poll_interval_secs: 15,
+            max_upload_kbps: 0,
+            max_download_kbps: 0,
         }])));
 
         st.apply_pure(&Message::IpcEventReceived(IpcEvent::StatusChanged {
@@ -690,6 +710,7 @@ mod tests {
             online: true,
             paused: true,
             syncing: true,
+            auth_required: false,
         }));
         let acc = st.active_account_status().unwrap();
         assert!(acc.paused && acc.syncing);
@@ -764,6 +785,7 @@ mod tests {
             tracked_files: 3,
             last_scan_at: Some(10),
             last_error: None,
+            excludes: vec!["target/".into()],
         }])));
         assert_eq!(st.backups.len(), 1);
         assert_eq!(st.backups[0].tracked_files, 3);
@@ -774,6 +796,7 @@ mod tests {
             online: true,
             paused: false,
             syncing: false,
+            auth_required: false,
             last_sync_at: None,
             last_error: None,
             quota_limit: Some(1000),
@@ -782,6 +805,12 @@ mod tests {
             open_conflicts: 0,
             pending_deletions: 0,
             cached_bytes: 0,
+            confirm_deletions: true,
+            include_shared_drives: true,
+            include_shared_with_me: true,
+            poll_interval_secs: 15,
+            max_upload_kbps: 0,
+            max_download_kbps: 0,
         }])));
 
         let rec = PendingDeletionRecord {

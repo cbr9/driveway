@@ -78,6 +78,26 @@ impl IpcClient {
         }
     }
 
+    pub async fn search(
+        &self,
+        account_id: Option<String>,
+        query: String,
+        limit: Option<usize>,
+    ) -> CoreResult<Vec<NodeSummary>> {
+        match self
+            .request(&IpcRequest::Search {
+                account_id,
+                query,
+                limit,
+            })
+            .await?
+        {
+            IpcResponse::DirListing { entries } => Ok(entries),
+            IpcResponse::Error { message } => Err(CoreError::Other(message)),
+            other => Err(CoreError::Other(format!("unexpected search reply: {other:?}"))),
+        }
+    }
+
     pub async fn pin(
         &self,
         account_id: Option<String>,
@@ -290,6 +310,7 @@ impl IpcClient {
         local_path: String,
         remote_path: Option<String>,
         mirror_deletions: bool,
+        excludes: Option<Vec<String>>,
     ) -> CoreResult<BackupFolderStatus> {
         match self
             .request(&IpcRequest::AddBackup {
@@ -297,12 +318,38 @@ impl IpcClient {
                 local_path,
                 remote_path,
                 mirror_deletions,
+                excludes,
             })
             .await?
         {
             IpcResponse::BackupAdded { backup } => Ok(backup),
             IpcResponse::Error { message } => Err(CoreError::Other(message)),
             other => Err(CoreError::Other(format!("unexpected add_backup reply: {other:?}"))),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_backup(
+        &self,
+        account_id: Option<String>,
+        backup_id: String,
+        remote_path: Option<String>,
+        mirror_deletions: Option<bool>,
+        excludes: Option<Vec<String>>,
+    ) -> CoreResult<BackupFolderStatus> {
+        match self
+            .request(&IpcRequest::UpdateBackup {
+                account_id,
+                backup_id,
+                remote_path,
+                mirror_deletions,
+                excludes,
+            })
+            .await?
+        {
+            IpcResponse::BackupAdded { backup } => Ok(backup),
+            IpcResponse::Error { message } => Err(CoreError::Other(message)),
+            other => Err(CoreError::Other(format!("unexpected update_backup reply: {other:?}"))),
         }
     }
 
@@ -349,6 +396,37 @@ impl IpcClient {
             IpcResponse::Ok => Ok(()),
             IpcResponse::Error { message } => Err(CoreError::Other(message)),
             other => Err(CoreError::Other(format!("unexpected run_backups_now reply: {other:?}"))),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_account_settings(
+        &self,
+        account_id: Option<String>,
+        confirm_deletions: Option<bool>,
+        include_shared_drives: Option<bool>,
+        include_shared_with_me: Option<bool>,
+        poll_interval_secs: Option<u64>,
+        max_upload_kbps: Option<u64>,
+        max_download_kbps: Option<u64>,
+    ) -> CoreResult<()> {
+        match self
+            .request(&IpcRequest::UpdateAccountSettings {
+                account_id,
+                confirm_deletions,
+                include_shared_drives,
+                include_shared_with_me,
+                poll_interval_secs,
+                max_upload_kbps,
+                max_download_kbps,
+            })
+            .await?
+        {
+            IpcResponse::Ok => Ok(()),
+            IpcResponse::Error { message } => Err(CoreError::Other(message)),
+            other => Err(CoreError::Other(format!(
+                "unexpected update_account_settings reply: {other:?}"
+            ))),
         }
     }
 

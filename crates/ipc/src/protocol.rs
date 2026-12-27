@@ -13,6 +13,8 @@ pub struct AccountStatus {
     pub online: bool,
     pub paused: bool,
     pub syncing: bool,
+    #[serde(default)]
+    pub auth_required: bool,
     pub last_sync_at: Option<i64>,
     pub last_error: Option<String>,
     pub quota_limit: Option<u64>,
@@ -22,6 +24,26 @@ pub struct AccountStatus {
     #[serde(default)]
     pub pending_deletions: usize,
     pub cached_bytes: u64,
+    #[serde(default = "default_true")]
+    pub confirm_deletions: bool,
+    #[serde(default = "default_true")]
+    pub include_shared_drives: bool,
+    #[serde(default = "default_true")]
+    pub include_shared_with_me: bool,
+    #[serde(default = "default_poll_interval")]
+    pub poll_interval_secs: u64,
+    #[serde(default)]
+    pub max_upload_kbps: u64,
+    #[serde(default)]
+    pub max_download_kbps: u64,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_poll_interval() -> u64 {
+    15
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,6 +61,14 @@ pub struct NodeSummary {
     pub web_view_link: Option<String>,
     #[serde(default)]
     pub mtime: i64,
+    #[serde(default)]
+    pub remote_id: String,
+    #[serde(default)]
+    pub md5: Option<String>,
+    #[serde(default)]
+    pub revision_id: Option<String>,
+    #[serde(default)]
+    pub cached_bytes: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -64,6 +94,8 @@ pub struct BackupFolderStatus {
     pub tracked_files: usize,
     pub last_scan_at: Option<i64>,
     pub last_error: Option<String>,
+    #[serde(default)]
+    pub excludes: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -82,6 +114,12 @@ pub enum IpcRequest {
     ListDir {
         account_id: Option<String>,
         path: String,
+    },
+    Search {
+        account_id: Option<String>,
+        query: String,
+        #[serde(default)]
+        limit: Option<usize>,
     },
     Pin {
         account_id: Option<String>,
@@ -142,6 +180,16 @@ pub enum IpcRequest {
         local_path: String,
         remote_path: Option<String>,
         mirror_deletions: bool,
+        #[serde(default)]
+        excludes: Option<Vec<String>>,
+    },
+    UpdateBackup {
+        account_id: Option<String>,
+        backup_id: String,
+        remote_path: Option<String>,
+        mirror_deletions: Option<bool>,
+        #[serde(default)]
+        excludes: Option<Vec<String>>,
     },
     RemoveBackup {
         account_id: Option<String>,
@@ -154,6 +202,15 @@ pub enum IpcRequest {
     },
     RunBackupsNow {
         account_id: Option<String>,
+    },
+    UpdateAccountSettings {
+        account_id: Option<String>,
+        confirm_deletions: Option<bool>,
+        include_shared_drives: Option<bool>,
+        include_shared_with_me: Option<bool>,
+        poll_interval_secs: Option<u64>,
+        max_upload_kbps: Option<u64>,
+        max_download_kbps: Option<u64>,
     },
     ReloadConfig,
     SubscribeEvents,
@@ -186,6 +243,8 @@ pub enum IpcEvent {
         online: bool,
         paused: bool,
         syncing: bool,
+        #[serde(default)]
+        auth_required: bool,
     },
     TransferUpdated(TransferStatus),
     TransferRemoved {

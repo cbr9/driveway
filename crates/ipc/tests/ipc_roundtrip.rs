@@ -24,6 +24,7 @@ impl DaemonService for FakeDaemon {
                     online: true,
                     paused: false,
                     syncing: false,
+                    auth_required: false,
                     last_sync_at: Some(42),
                     last_error: None,
                     quota_limit: Some(1000),
@@ -32,6 +33,12 @@ impl DaemonService for FakeDaemon {
                     open_conflicts: 0,
                     pending_deletions: 0,
                     cached_bytes: 128,
+                    confirm_deletions: true,
+                    include_shared_drives: true,
+                    include_shared_with_me: true,
+                    poll_interval_secs: 15,
+                    max_upload_kbps: 0,
+                    max_download_kbps: 0,
                 }],
             },
             IpcRequest::SetPaused { account_id, paused } => {
@@ -40,6 +47,7 @@ impl DaemonService for FakeDaemon {
                     online: true,
                     paused,
                     syncing: false,
+                    auth_required: false,
                 });
                 IpcResponse::Ok
             }
@@ -183,9 +191,43 @@ fn wire_format_contract_matches_external_clients() {
                 local_path: "/home/u/Documents".into(),
                 remote_path: Some("/Backups/host/Documents".into()),
                 mirror_deletions: false,
+                excludes: Some(vec!["*.tmp".into()]),
             },
             "add_backup",
-            vec!["account_id", "local_path", "remote_path", "mirror_deletions"],
+            vec!["account_id", "local_path", "remote_path", "mirror_deletions", "excludes"],
+        ),
+        (
+            IpcRequest::UpdateBackup {
+                account_id: Some("personal".into()),
+                backup_id: "documents".into(),
+                remote_path: Some("/Backups/new".into()),
+                mirror_deletions: Some(true),
+                excludes: Some(vec!["target/".into()]),
+            },
+            "update_backup",
+            vec!["account_id", "backup_id", "remote_path", "mirror_deletions", "excludes"],
+        ),
+        (
+            IpcRequest::Search {
+                account_id: None,
+                query: "budget".into(),
+                limit: Some(50),
+            },
+            "search",
+            vec!["account_id", "query", "limit"],
+        ),
+        (
+            IpcRequest::UpdateAccountSettings {
+                account_id: Some("personal".into()),
+                confirm_deletions: Some(false),
+                include_shared_drives: Some(true),
+                include_shared_with_me: Some(true),
+                poll_interval_secs: Some(30),
+                max_upload_kbps: Some(512),
+                max_download_kbps: Some(1024),
+            },
+            "update_account_settings",
+            vec!["account_id", "confirm_deletions", "poll_interval_secs", "max_upload_kbps"],
         ),
         (
             IpcRequest::RemoveBackup {
@@ -240,6 +282,10 @@ fn wire_format_contract_matches_external_clients() {
             read_only: true,
             web_view_link: Some("https://docs.google.com/document/d/plan".into()),
             mtime: 1_700_000_000,
+            remote_id: "plan".into(),
+            md5: None,
+            revision_id: Some("rev-1".into()),
+            cached_bytes: 0,
         }],
     })
     .unwrap();
@@ -314,6 +360,7 @@ fn wire_format_contract_matches_external_clients() {
             tracked_files: 12,
             last_scan_at: Some(100),
             last_error: None,
+            excludes: vec!["target/".into()],
         },
     })
     .unwrap();

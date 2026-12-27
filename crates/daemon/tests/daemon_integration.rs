@@ -684,6 +684,7 @@ async fn local_folder_backup_syncs_new_and_modified_files_without_touching_origi
             inside.to_string_lossy().into_owned(),
             None,
             false,
+            None,
         )
         .await
         .is_err());
@@ -694,6 +695,7 @@ async fn local_folder_backup_syncs_new_and_modified_files_without_touching_origi
             docs.to_string_lossy().into_owned(),
             None,
             false,
+            None,
         )
         .await
         .unwrap();
@@ -724,6 +726,8 @@ async fn local_folder_backup_syncs_new_and_modified_files_without_touching_origi
     // Modify a.txt and add c.txt, then back up again.
     std::fs::write(docs.join("a.txt"), b"hello v2 updated").unwrap();
     std::fs::write(docs.join("c.txt"), b"brand new").unwrap();
+    // Ignored temp file must not be uploaded.
+    std::fs::write(docs.join("ignored.tmp"), b"skip me").unwrap();
     client.run_backups_now(Some("acc1".into())).await.unwrap();
     assert_eq!(
         srv.get_file_by_name(&docs_remote.id, "a.txt").unwrap().content,
@@ -733,6 +737,54 @@ async fn local_folder_backup_syncs_new_and_modified_files_without_touching_origi
         srv.get_file_by_name(&docs_remote.id, "c.txt").unwrap().content,
         b"brand new"
     );
+    assert!(srv.get_file_by_name(&docs_remote.id, "ignored.tmp").is_none());
+
+    // Update backup excludes/mirror flag and verify persistence + global search + web preview links.
+    let updated_bk = client
+        .update_backup(
+            Some("acc1".into()),
+            added.id.clone(),
+            None,
+            Some(true),
+            Some(vec!["*.tmp".into(), "*.bak".into()]),
+        )
+        .await
+        .unwrap();
+    assert!(updated_bk.mirror_deletions);
+    assert_eq!(updated_bk.excludes, vec!["*.tmp", "*.bak"]);
+
+    let hits = client
+        .search(Some("acc1".into()), "hello".into(), Some(10))
+        .await
+        .unwrap();
+    assert!(hits.is_empty());
+    let hits = client
+        .search(Some("acc1".into()), "a.txt".into(), Some(10))
+        .await
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert!(hits[0]
+        .web_view_link
+        .as_deref()
+        .is_some_and(|u| u.contains("drive.google.com")));
+
+    client
+        .update_account_settings(
+            Some("acc1".into()),
+            Some(false),
+            Some(true),
+            Some(false),
+            Some(30),
+            Some(512),
+            Some(1024),
+        )
+        .await
+        .unwrap();
+    let st = client.status(Some("acc1".into())).await.unwrap();
+    assert!(!st[0].confirm_deletions);
+    assert_eq!(st[0].poll_interval_secs, 30);
+    assert_eq!(st[0].max_upload_kbps, 512);
+    assert_eq!(st[0].max_download_kbps, 1024);
 
     // Removing the backup updates config.toml and leaves cloud files intact.
     client

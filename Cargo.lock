@@ -581,14 +581,17 @@ dependencies = [
  "driveway-sync",
  "driveway-vfs",
  "fuse3",
+ "futures-util",
  "libc",
  "md5",
+ "nix",
  "serde_json",
  "tempfile",
  "tokio",
  "tokio-util",
  "tracing",
  "tracing-subscriber",
+ "zbus",
 ]
 
 [[package]]

@@ -53,10 +53,19 @@ pub enum Command {
     Status {
         #[arg(long)]
         account: Option<String>,
+        #[arg(long, help = "Emit single-line JSON for Waybar custom modules")]
+        waybar: bool,
     },
     Ls {
         #[arg(default_value = "/")]
         path: String,
+        #[arg(long)]
+        account: Option<String>,
+    },
+    Search {
+        query: String,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
         #[arg(long)]
         account: Option<String>,
     },
@@ -130,6 +139,7 @@ pub enum Command {
         account: Option<String>,
     },
     Open {
+        #[arg(default_value = "/")]
         path: String,
         #[arg(long)]
         account: Option<String>,
@@ -152,6 +162,19 @@ pub enum BackupAction {
         remote_path: Option<String>,
         #[arg(long)]
         mirror_deletions: bool,
+        #[arg(long = "exclude", help = "Exclude glob pattern (repeatable)")]
+        exclude: Vec<String>,
+        #[arg(long)]
+        account: Option<String>,
+    },
+    Update {
+        backup_id: String,
+        #[arg(long)]
+        remote_path: Option<String>,
+        #[arg(long)]
+        mirror_deletions: Option<bool>,
+        #[arg(long = "exclude", help = "Replace exclude glob patterns (repeatable)")]
+        exclude: Vec<String>,
         #[arg(long)]
         account: Option<String>,
     },
@@ -296,8 +319,17 @@ pub async fn run_cli(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
             let _ = client.reload_config().await;
             Ok(format!("Logged out account '{target_id}'."))
         }
-        Command::Status { account } => {
+        Command::Status { account, waybar } => {
             let accounts = client.status(account).await?;
+            if waybar {
+                let (text, class, tooltip) = format_waybar_status(&accounts);
+                return Ok(serde_json::json!({
+                    "text": text,
+                    "tooltip": tooltip,
+                    "class": class,
+                })
+                .to_string());
+            }
             if cli.json {
                 return Ok(serde_json::to_string_pretty(&accounts)?);
             }
@@ -306,7 +338,9 @@ pub async fn run_cli(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
             }
             let mut out = String::new();
             for a in accounts {
-                let state = if a.paused {
+                let state = if a.auth_required {
+                    "auth-required"
+                } else if a.paused {
                     "paused"
                 } else if !a.online {
                     "offline"
@@ -316,7 +350,7 @@ pub async fn run_cli(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
                     "idle"
                 };
                 out.push_str(&format!(
-                    "[{}] {} ({}) state={} mount={} pending_uploads={} conflicts={} cached={}B\n",
+                    "[{}] {} ({}) state={} mount={} pending_uploads={} conflicts={} deletions={} cached={}B\n",
                     a.account_id,
                     if a.email.is_empty() { "<pending>" } else { &a.email },
                     if a.online { "online" } else { "offline" },
@@ -324,7 +358,32 @@ pub async fn run_cli(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
                     a.mount_point,
                     a.pending_uploads,
                     a.open_conflicts,
+                    a.pending_deletions,
                     a.cached_bytes,
+                ));
+            }
+            Ok(out.trim_end().to_string())
+        }
+        Command::Search {
+            query,
+            limit,
+            account,
+        } => {
+            let entries = client.search(account, query, Some(limit)).await?;
+            if cli.json {
+                return Ok(serde_json::to_string_pretty(&entries)?);
+            }
+            if entries.is_empty() {
+                return Ok("No matching items.".into());
+            }
+            let mut out = String::new();
+            for e in entries {
+                let pin_mark = if e.pinned { "P" } else { "-" };
+                out.push_str(&format!(
+                    "{pin_mark} {:<10} {:>10} {}\n",
+                    e.local_state.as_str(),
+                    e.size,
+                    e.path
                 ));
             }
             Ok(out.trim_end().to_string())
@@ -536,19 +595,27 @@ pub async fn run_cli(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
                 format!("/{path}")
             };
             let trimmed = norm.trim_end_matches('/');
-            let (parent, name) = match trimmed.rfind('/') {
-                Some(0) => ("/".to_string(), &trimmed[1..]),
-                Some(i) => (trimmed[..i].to_string(), &trimmed[i + 1..]),
-                None => ("/".to_string(), trimmed),
+            let url = if trimmed.is_empty() {
+                driveway_core::mime::MY_DRIVE_WEB_URL.to_string()
+            } else if trimmed == "/Shared Drives" {
+                driveway_core::mime::SHARED_DRIVES_WEB_URL.to_string()
+            } else if trimmed == "/Shared with Me" {
+                driveway_core::mime::SHARED_WITH_ME_WEB_URL.to_string()
+            } else {
+                let (parent, name) = match trimmed.rfind('/') {
+                    Some(0) => ("/".to_string(), &trimmed[1..]),
+                    Some(i) => (trimmed[..i].to_string(), &trimmed[i + 1..]),
+                    None => ("/".to_string(), trimmed),
+                };
+                let entries = client.list_dir(account, parent).await?;
+                let entry = entries
+                    .into_iter()
+                    .find(|e| e.name == name)
+                    .ok_or_else(|| format!("path not found: {norm}"))?;
+                entry
+                    .web_view_link
+                    .ok_or_else(|| format!("no Google Drive link available for {norm}"))?
             };
-            let entries = client.list_dir(account, parent).await?;
-            let entry = entries
-                .into_iter()
-                .find(|e| e.name == name)
-                .ok_or_else(|| format!("path not found: {norm}"))?;
-            let url = entry
-                .web_view_link
-                .ok_or_else(|| format!("no Google Drive link available for {norm}"))?;
             std::process::Command::new("xdg-open").arg(&url).spawn()?;
             Ok(format!("Opened {url}"))
         }
@@ -596,15 +663,18 @@ pub async fn run_cli(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
                 local_path,
                 remote_path,
                 mirror_deletions,
+                exclude,
                 account,
             } => {
                 let local_str = local_path.to_string_lossy().into_owned();
+                let excludes_opt = (!exclude.is_empty()).then_some(exclude.clone());
                 if let Ok(b) = client
                     .add_backup(
                         account.clone(),
                         local_str.clone(),
                         remote_path.clone(),
                         mirror_deletions,
+                        excludes_opt,
                     )
                     .await
                 {
@@ -637,13 +707,61 @@ pub async fn run_cli(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
                     remote_path: remote.clone(),
                     enabled: true,
                     mirror_deletions,
-                    excludes: driveway_core::ignore::default_backup_excludes(),
+                    excludes: if exclude.is_empty() {
+                        driveway_core::ignore::default_backup_excludes()
+                    } else {
+                        exclude
+                    },
                 };
                 target.backup_folders.push(entry);
                 cfg.save(&cfg_path)?;
                 Ok(format!(
                     "Added backup '{id}' in config ({} -> {remote})",
                     abs.display()
+                ))
+            }
+            BackupAction::Update {
+                backup_id,
+                remote_path,
+                mirror_deletions,
+                exclude,
+                account,
+            } => {
+                let excludes_opt = (!exclude.is_empty()).then_some(exclude.clone());
+                if let Ok(b) = client
+                    .update_backup(
+                        account.clone(),
+                        backup_id.clone(),
+                        remote_path.clone(),
+                        mirror_deletions,
+                        excludes_opt,
+                    )
+                    .await
+                {
+                    if cli.json {
+                        return Ok(serde_json::to_string_pretty(&b)?);
+                    }
+                    return Ok(format!("Updated backup '{}' (-> {})", b.id, b.remote_path));
+                }
+                let target = find_account_mut(&mut cfg, account.as_deref())?;
+                let b = target
+                    .backup_folders
+                    .iter_mut()
+                    .find(|b| b.id == backup_id)
+                    .ok_or_else(|| format!("unknown backup '{backup_id}'"))?;
+                if let Some(rp) = remote_path {
+                    b.remote_path = rp;
+                }
+                if let Some(md) = mirror_deletions {
+                    b.mirror_deletions = md;
+                }
+                if !exclude.is_empty() {
+                    b.excludes = exclude;
+                }
+                let saved_remote = b.remote_path.clone();
+                cfg.save(&cfg_path)?;
+                Ok(format!(
+                    "Updated backup '{backup_id}' in config (-> {saved_remote})"
                 ))
             }
             BackupAction::Remove { backup_id, account } => {
@@ -785,4 +903,44 @@ fn dirs_home() -> PathBuf {
     std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn format_waybar_status(accounts: &[driveway_ipc::AccountStatus]) -> (&'static str, &'static str, String) {
+    if accounts.is_empty() {
+        return ("󰅟", "offline", "driveway: no accounts configured".into());
+    }
+    let auth_needed = accounts.iter().any(|a| a.auth_required);
+    let conflicts: usize = accounts.iter().map(|a| a.open_conflicts).sum();
+    let deletions: usize = accounts.iter().map(|a| a.pending_deletions).sum();
+    let uploads: usize = accounts.iter().map(|a| a.pending_uploads).sum();
+    let syncing = accounts.iter().any(|a| a.syncing);
+    let paused = accounts.iter().all(|a| a.paused);
+    let online = accounts.iter().any(|a| a.online);
+
+    let (text, class) = if auth_needed {
+        ("󰅟 !", "auth-required")
+    } else if conflicts > 0 || deletions > 0 {
+        ("󰅟 !", "attention")
+    } else if paused {
+        ("󰅟 ⏸", "paused")
+    } else if !online {
+        ("󰅟 ✕", "offline")
+    } else if syncing || uploads > 0 {
+        ("󰅟 ↑", "syncing")
+    } else {
+        ("󰅟", "idle")
+    };
+
+    let mut lines = Vec::new();
+    for a in accounts {
+        let label = if a.email.is_empty() { &a.account_id } else { &a.email };
+        lines.push(format!(
+            "{label}: uploads={} conflicts={} deletions={}{}",
+            a.pending_uploads,
+            a.open_conflicts,
+            a.pending_deletions,
+            if a.auth_required { " [re-auth needed]" } else { "" }
+        ));
+    }
+    (text, class, lines.join("\n"))
 }

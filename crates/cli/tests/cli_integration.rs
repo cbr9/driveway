@@ -39,6 +39,21 @@ fn parses_cli_subcommands() {
     assert!(format!("{:?}", b_add.command).contains("mirror_deletions: true"));
     assert!(Cli::try_parse_from(["driveway", "backup", "list"]).is_ok());
     assert!(Cli::try_parse_from(["driveway", "backup", "run"]).is_ok());
+    assert!(Cli::try_parse_from(["driveway", "status", "--waybar"]).is_ok());
+    assert!(Cli::try_parse_from(["driveway", "search", "roadmap", "--limit", "20"]).is_ok());
+    assert!(Cli::try_parse_from(["driveway", "open"]).is_ok());
+    let b_ex = Cli::try_parse_from([
+        "driveway",
+        "backup",
+        "add",
+        "/tmp/docs",
+        "--exclude",
+        "target/",
+        "--exclude",
+        "*.log",
+    ])
+    .unwrap();
+    assert!(format!("{:?}", b_ex.command).contains("target/"));
 }
 
 #[tokio::test]

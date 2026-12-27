@@ -1499,7 +1499,7 @@ fn handle_message(ctrl: &Rc<Controller>, msg: Message) {
             let path_str = path.to_string_lossy().into_owned();
             spawn_ipc(ctrl, move |c| async move {
                 let res = c
-                    .add_backup(acc, path_str, None, false)
+                    .add_backup(acc, path_str, None, false, None)
                     .await
                     .map(|b| format!("Backing up {} → {}", b.local_path, b.remote_path))
                     .map_err(|e| e.to_string());
