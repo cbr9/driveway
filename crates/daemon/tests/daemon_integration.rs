@@ -46,6 +46,9 @@ async fn multi_account_daemon_serves_all_ipc_operations() {
         chunk_size_bytes: 1024,
         upload_chunk_bytes: 256 * 1024,
         poll_interval_secs: 60,
+        upload_concurrency: 4,
+        max_upload_kbps: 0,
+        max_download_kbps: 0,
         cache_high_watermark_bytes: 1024 * 100,
         cache_low_watermark_bytes: 1024 * 50,
         accounts: vec![
@@ -234,6 +237,9 @@ async fn set_cache_limits_persists_and_reload_config_updates_accounts() {
         chunk_size_bytes: 1024,
         upload_chunk_bytes: 256 * 1024,
         poll_interval_secs: 60,
+        upload_concurrency: 4,
+        max_upload_kbps: 0,
+        max_download_kbps: 0,
         cache_high_watermark_bytes: 1024 * 1024,
         cache_low_watermark_bytes: 512 * 1024,
         accounts: vec![AccountConfig {
@@ -355,6 +361,9 @@ async fn offline_files_ingested_before_mount_and_synced() {
         chunk_size_bytes: 1024,
         upload_chunk_bytes: 256 * 1024,
         poll_interval_secs: 60,
+        upload_concurrency: 4,
+        max_upload_kbps: 0,
+        max_download_kbps: 0,
         cache_high_watermark_bytes: 1024 * 1024,
         cache_low_watermark_bytes: 512 * 1024,
         accounts: vec![AccountConfig {
@@ -420,6 +429,9 @@ async fn move_mount_relocates_folder_and_persists_config() {
         chunk_size_bytes: 1024,
         upload_chunk_bytes: 256 * 1024,
         poll_interval_secs: 60,
+        upload_concurrency: 4,
+        max_upload_kbps: 0,
+        max_download_kbps: 0,
         cache_high_watermark_bytes: 1024 * 1024,
         cache_low_watermark_bytes: 512 * 1024,
         accounts: vec![AccountConfig {
@@ -515,6 +527,9 @@ async fn delete_confirmation_can_restore_or_trash_remote() {
         chunk_size_bytes: 1024,
         upload_chunk_bytes: 256 * 1024,
         poll_interval_secs: 60,
+        upload_concurrency: 4,
+        max_upload_kbps: 0,
+        max_download_kbps: 0,
         cache_high_watermark_bytes: 1024 * 1024,
         cache_low_watermark_bytes: 512 * 1024,
         accounts: vec![AccountConfig {
@@ -618,6 +633,9 @@ async fn local_folder_backup_syncs_new_and_modified_files_without_touching_origi
         chunk_size_bytes: 1024,
         upload_chunk_bytes: 256 * 1024,
         poll_interval_secs: 60,
+        upload_concurrency: 4,
+        max_upload_kbps: 0,
+        max_download_kbps: 0,
         cache_high_watermark_bytes: 1024 * 1024,
         cache_low_watermark_bytes: 512 * 1024,
         accounts: vec![AccountConfig {

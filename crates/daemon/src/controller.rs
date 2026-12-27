@@ -495,6 +495,7 @@ impl DaemonController {
             remote_path: norm_remote,
             enabled: true,
             mirror_deletions,
+            excludes: driveway_core::ignore::default_backup_excludes(),
         };
         list.push(cfg_entry.clone());
         rt.set_backup_folders(list.clone());

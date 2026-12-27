@@ -13,6 +13,7 @@ pub const DEFAULT_UPLOAD_CHUNK_BYTES: u64 = 1024 * 1024;
 pub const DEFAULT_CACHE_HIGH_WATERMARK_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 pub const DEFAULT_CACHE_LOW_WATERMARK_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 pub const DEFAULT_POLL_INTERVAL_SECS: u64 = 15;
+pub const DEFAULT_UPLOAD_CONCURRENCY: usize = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackupFolderConfig {
@@ -23,6 +24,8 @@ pub struct BackupFolderConfig {
     pub enabled: bool,
     #[serde(default)]
     pub mirror_deletions: bool,
+    #[serde(default = "crate::ignore::default_backup_excludes")]
+    pub excludes: Vec<String>,
 }
 
 pub fn default_backup_remote_path(local_path: &Path) -> String {
@@ -133,6 +136,10 @@ fn default_poll_interval() -> u64 {
     DEFAULT_POLL_INTERVAL_SECS
 }
 
+fn default_upload_concurrency() -> usize {
+    DEFAULT_UPLOAD_CONCURRENCY
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default = "default_cache_dir")]
@@ -151,6 +158,12 @@ pub struct Config {
     pub upload_chunk_bytes: u64,
     #[serde(default = "default_poll_interval")]
     pub poll_interval_secs: u64,
+    #[serde(default = "default_upload_concurrency")]
+    pub upload_concurrency: usize,
+    #[serde(default)]
+    pub max_upload_kbps: u64,
+    #[serde(default)]
+    pub max_download_kbps: u64,
     #[serde(default)]
     pub accounts: Vec<AccountConfig>,
 }
@@ -166,6 +179,9 @@ impl Default for Config {
             chunk_size_bytes: DEFAULT_CHUNK_SIZE_BYTES,
             upload_chunk_bytes: DEFAULT_UPLOAD_CHUNK_BYTES,
             poll_interval_secs: DEFAULT_POLL_INTERVAL_SECS,
+            upload_concurrency: DEFAULT_UPLOAD_CONCURRENCY,
+            max_upload_kbps: 0,
+            max_download_kbps: 0,
             accounts: Vec::new(),
         }
     }
@@ -249,6 +265,11 @@ impl Config {
                 "cache_low_watermark_bytes must be <= cache_high_watermark_bytes".into(),
             ));
         }
+        if self.upload_concurrency == 0 {
+            return Err(CoreError::InvalidConfig(
+                "upload_concurrency must be >= 1".into(),
+            ));
+        }
         Ok(())
     }
 
@@ -307,6 +328,7 @@ mod tests {
                 remote_path: "/Backups/host/Documents".into(),
                 enabled: true,
                 mirror_deletions: false,
+                excludes: crate::ignore::default_backup_excludes(),
             }],
         });
 

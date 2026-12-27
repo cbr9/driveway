@@ -14,6 +14,8 @@ pub struct AccountRuntimeState {
     pub online: bool,
     pub paused: bool,
     pub syncing: bool,
+    #[serde(default)]
+    pub auth_required: bool,
     pub last_sync_at: Option<i64>,
     pub last_error: Option<String>,
 }
@@ -45,6 +47,7 @@ impl TransferTracker {
                 online: true,
                 paused: false,
                 syncing: false,
+                auth_required: false,
                 last_sync_at: None,
                 last_error: None,
             }),
@@ -87,7 +90,32 @@ impl TransferTracker {
         let snapshot = {
             let mut s = self.state.lock().unwrap();
             s.online = true;
+            s.auth_required = false;
             s.last_sync_at = Some(now);
+            s.last_error = None;
+            s.clone()
+        };
+        let _ = self.events.send(SyncEvent::StatusChanged(snapshot));
+    }
+
+    pub fn mark_auth_required(&self, err: String) {
+        let snapshot = {
+            let mut s = self.state.lock().unwrap();
+            s.online = false;
+            s.auth_required = true;
+            s.last_error = Some(err);
+            s.clone()
+        };
+        let _ = self.events.send(SyncEvent::StatusChanged(snapshot));
+    }
+
+    pub fn clear_auth_required(&self) {
+        let snapshot = {
+            let mut s = self.state.lock().unwrap();
+            if !s.auth_required {
+                return;
+            }
+            s.auth_required = false;
             s.last_error = None;
             s.clone()
         };

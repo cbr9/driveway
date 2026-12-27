@@ -1,6 +1,6 @@
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -8,6 +8,7 @@ use bytes::Bytes;
 use chrono::Utc;
 use serde_json::json;
 use tokio::sync::{Notify, Semaphore};
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
@@ -18,6 +19,7 @@ use driveway_core::model::{
     PendingDeletionAction, PendingDeletionStatus, RemoteNode, ResumableUploadInit,
     TransferDirection, TransferState, TransferStatus, UploadChunkResult, UploadSession, ROOT_INODE,
 };
+use driveway_core::throttle::BandwidthLimiter;
 use driveway_gdrive::GDriveClient;
 use driveway_store::{ConflictCandidate, Store, UploadJob, UploadOpKind};
 
@@ -25,17 +27,32 @@ use crate::tracker::TransferTracker;
 
 pub struct SyncEngine {
     account_id: String,
-    include_shared_drives: bool,
-    include_shared_with_me: bool,
+    include_shared_drives: AtomicBool,
+    include_shared_with_me: AtomicBool,
     upload_chunk_bytes: u64,
-    poll_interval: Duration,
+    upload_concurrency: usize,
+    poll_interval_secs: AtomicU64,
     retry_base_secs: AtomicU64,
     store: Store,
     cache: Arc<BlockCache>,
     client: Arc<GDriveClient>,
     sync_notify: Arc<Notify>,
+    poll_notify: Arc<Notify>,
+    upload_limiter: Arc<BandwidthLimiter>,
     tracker: Arc<TransferTracker>,
     invalidation_tx: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<CacheInvalidation>>>,
+}
+
+#[derive(Clone)]
+struct UploadWorker {
+    account_id: String,
+    upload_chunk_bytes: u64,
+    retry_base_secs: u64,
+    store: Store,
+    cache: Arc<BlockCache>,
+    client: Arc<GDriveClient>,
+    upload_limiter: Arc<BandwidthLimiter>,
+    tracker: Arc<TransferTracker>,
 }
 
 impl SyncEngine {
@@ -54,17 +71,89 @@ impl SyncEngine {
     ) -> Self {
         Self {
             account_id,
-            include_shared_drives,
-            include_shared_with_me,
+            include_shared_drives: AtomicBool::new(include_shared_drives),
+            include_shared_with_me: AtomicBool::new(include_shared_with_me),
             upload_chunk_bytes: upload_chunk_bytes.max(1),
-            poll_interval,
+            upload_concurrency: 4,
+            poll_interval_secs: AtomicU64::new(poll_interval.as_secs().max(1)),
             retry_base_secs: AtomicU64::new(5),
             store,
             cache,
             client,
             sync_notify,
+            poll_notify: Arc::new(Notify::new()),
+            upload_limiter: Arc::new(BandwidthLimiter::unlimited()),
             tracker,
             invalidation_tx: std::sync::Mutex::new(None),
+        }
+    }
+
+    pub fn with_upload_concurrency(mut self, concurrency: usize) -> Self {
+        self.upload_concurrency = concurrency.max(1);
+        self
+    }
+
+    pub fn with_upload_limiter(mut self, limiter: Arc<BandwidthLimiter>) -> Self {
+        self.upload_limiter = limiter;
+        self
+    }
+
+    pub fn set_upload_limit_kbps(&self, kbps: u64) {
+        self.upload_limiter.set_limit_kbps(kbps);
+    }
+
+    pub fn upload_limit_kbps(&self) -> u64 {
+        self.upload_limiter.limit_kbps()
+    }
+
+    pub fn set_poll_interval_secs(&self, secs: u64) {
+        self.poll_interval_secs.store(secs.max(1), Ordering::Relaxed);
+        self.poll_notify.notify_one();
+    }
+
+    pub fn poll_interval_secs(&self) -> u64 {
+        self.poll_interval_secs.load(Ordering::Relaxed)
+    }
+
+    pub fn set_shared_options(&self, include_shared_drives: bool, include_shared_with_me: bool) {
+        self.include_shared_drives
+            .store(include_shared_drives, Ordering::Relaxed);
+        self.include_shared_with_me
+            .store(include_shared_with_me, Ordering::Relaxed);
+    }
+
+    pub fn include_shared_drives(&self) -> bool {
+        self.include_shared_drives.load(Ordering::Relaxed)
+    }
+
+    pub fn include_shared_with_me(&self) -> bool {
+        self.include_shared_with_me.load(Ordering::Relaxed)
+    }
+
+    pub fn wake_poll(&self) {
+        self.poll_notify.notify_one();
+    }
+
+    fn upload_worker(&self) -> UploadWorker {
+        UploadWorker {
+            account_id: self.account_id.clone(),
+            upload_chunk_bytes: self.upload_chunk_bytes,
+            retry_base_secs: self.retry_base_secs.load(Ordering::Relaxed),
+            store: self.store.clone(),
+            cache: self.cache.clone(),
+            client: self.client.clone(),
+            upload_limiter: self.upload_limiter.clone(),
+            tracker: self.tracker.clone(),
+        }
+    }
+
+    fn record_sync_error(&self, err: &CoreError) {
+        match err {
+            CoreError::AuthRequired(msg) => self.tracker.mark_auth_required(msg.clone()),
+            CoreError::Offline(_) | CoreError::RateLimited { .. } => {
+                self.tracker.mark_error(false, err.to_string());
+            }
+            _ => self.tracker.mark_error(true, err.to_string()),
         }
     }
 
@@ -100,10 +189,7 @@ impl SyncEngine {
         self.tracker.set_syncing(false);
         match &res {
             Ok(()) => self.tracker.mark_online(Utc::now().timestamp()),
-            Err(e) => {
-                let offline = matches!(e, CoreError::Offline(_) | CoreError::RateLimited { .. });
-                self.tracker.mark_error(!offline, e.to_string());
-            }
+            Err(e) => self.record_sync_error(e),
         }
         res
     }
@@ -114,14 +200,14 @@ impl SyncEngine {
             &self.account_id,
             &about.email,
             &about.root_remote_id,
-            self.include_shared_with_me,
-            self.include_shared_drives,
+            self.include_shared_with_me(),
+            self.include_shared_drives(),
         )?;
         self.store.set_quota(about.quota_limit, about.quota_usage)?;
 
         let start_token = self.client.fetch_start_page_token().await?;
 
-        if self.include_shared_drives {
+        if self.include_shared_drives() {
             let drives = self.client.list_shared_drives().await?;
             self.store.upsert_shared_drives(&drives)?;
         }
@@ -167,10 +253,7 @@ impl SyncEngine {
         self.tracker.set_syncing(false);
         match &res {
             Ok(_) => self.tracker.mark_online(Utc::now().timestamp()),
-            Err(e) => {
-                let offline = matches!(e, CoreError::Offline(_) | CoreError::RateLimited { .. });
-                self.tracker.mark_error(!offline, e.to_string());
-            }
+            Err(e) => self.record_sync_error(e),
         }
         res
     }
@@ -262,9 +345,102 @@ impl SyncEngine {
     }
 
     pub async fn drain_uploads(&self) -> CoreResult<usize> {
+        if self.tracker.is_paused() {
+            return Ok(0);
+        }
         let mut completed = 0usize;
-        while self.process_one_upload().await? {
-            completed += 1;
+        let max_batch = self.upload_concurrency.max(1);
+        let worker = self.upload_worker();
+
+        loop {
+            if self.tracker.is_paused() {
+                break;
+            }
+            let now = Utc::now().timestamp();
+            let due = self.store.list_due_uploads(now, max_batch.max(8))?;
+            if due.is_empty() {
+                break;
+            }
+
+            // Collect independent CreateFile/UpdateContent jobs with distinct inodes.
+            // Stop before any structural/metadata job to guarantee parent-before-child ordering.
+            let mut batch: Vec<UploadJob> = Vec::new();
+            let mut seen_inodes = std::collections::HashSet::new();
+            for job in due {
+                let is_content = matches!(
+                    job.op_kind,
+                    UploadOpKind::CreateFile | UploadOpKind::UpdateContent
+                );
+                if !is_content {
+                    if batch.is_empty() {
+                        batch.push(job);
+                    }
+                    break;
+                }
+                if seen_inodes.contains(&job.inode) {
+                    continue;
+                }
+                if job.op_kind == UploadOpKind::CreateFile {
+                    let parent_ready = serde_json::from_str::<serde_json::Value>(&job.payload_json)
+                        .ok()
+                        .and_then(|v| v.get("parent_inode").and_then(|p| p.as_u64()))
+                        .and_then(|pi| self.store.get_node(pi).ok().flatten())
+                        .is_some_and(|n| !n.is_local_only_id());
+                    if !parent_ready {
+                        continue;
+                    }
+                }
+                seen_inodes.insert(job.inode);
+                batch.push(job);
+                if batch.len() >= max_batch {
+                    break;
+                }
+            }
+
+            if batch.is_empty() {
+                break;
+            }
+            if batch.len() == 1 {
+                let progressed = worker.process_job(batch.remove(0)).await?;
+                if !progressed {
+                    break;
+                }
+                completed += 1;
+                continue;
+            }
+
+            let mut set = JoinSet::new();
+            for job in batch {
+                let w = worker.clone();
+                set.spawn(async move { w.process_job(job).await });
+            }
+            let mut batch_progressed = 0usize;
+            let mut first_err: Option<CoreError> = None;
+            while let Some(joined) = set.join_next().await {
+                match joined {
+                    Ok(Ok(true)) => {
+                        batch_progressed += 1;
+                        completed += 1;
+                    }
+                    Ok(Ok(false)) => {}
+                    Ok(Err(e)) => {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                    }
+                    Err(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(CoreError::Other(format!("upload task panicked: {e}")));
+                        }
+                    }
+                }
+            }
+            if let Some(err) = first_err {
+                return Err(err);
+            }
+            if batch_progressed == 0 {
+                break;
+            }
         }
         Ok(completed)
     }
@@ -277,7 +453,12 @@ impl SyncEngine {
         let Some(job) = self.store.peek_due_upload(now)? else {
             return Ok(false);
         };
+        self.upload_worker().process_job(job).await
+    }
+}
 
+impl UploadWorker {
+    async fn process_job(&self, job: UploadJob) -> CoreResult<bool> {
         let result = self.run_upload_job(&job).await;
         match result {
             Ok(progressed) => {
@@ -287,7 +468,6 @@ impl SyncEngine {
                 Ok(progressed)
             }
             Err(err) => {
-                let retry_base = self.retry_base_secs.load(Ordering::Relaxed);
                 let backoff_secs = match &err {
                     CoreError::RateLimited {
                         retry_after: Some(ra),
@@ -295,14 +475,23 @@ impl SyncEngine {
                     } => ra.as_secs(),
                     _ => {
                         let exp = 1u64.checked_shl(job.attempts.min(6)).unwrap_or(64);
-                        retry_base.saturating_mul(exp).min(300)
+                        self.retry_base_secs.saturating_mul(exp).min(300)
                     }
                 };
                 let next_retry = Utc::now().timestamp() + backoff_secs as i64;
                 self.store
                     .fail_upload_with_backoff(job.id, next_retry, &err.to_string())?;
-                let offline = matches!(err, CoreError::Offline(_) | CoreError::RateLimited { .. });
-                self.tracker.mark_error(!offline, err.to_string());
+                match &err {
+                    CoreError::AuthRequired(msg) => {
+                        self.tracker.mark_auth_required(msg.clone());
+                    }
+                    CoreError::Offline(_) | CoreError::RateLimited { .. } => {
+                        self.tracker.mark_error(false, err.to_string());
+                    }
+                    _ => {
+                        self.tracker.mark_error(true, err.to_string());
+                    }
+                }
                 self.tracker.upsert_transfer(TransferStatus {
                     id: format!("up-{}", job.id),
                     account_id: self.account_id.clone(),
@@ -319,6 +508,26 @@ impl SyncEngine {
                 Err(err)
             }
         }
+    }
+
+    fn record_conflict_candidate(&self, cand: ConflictCandidate) -> CoreResult<i64> {
+        let backup_path = self.cache.snapshot_dirty_for_conflict(cand.inode)?;
+        let id = self.store.insert_conflict(
+            cand.inode,
+            &cand.remote_id,
+            &cand.local_path,
+            cand.local_md5.as_deref(),
+            cand.remote_md5.as_deref(),
+            cand.base_revision_id.as_deref(),
+            cand.remote_revision_id.as_deref(),
+            &backup_path.to_string_lossy(),
+        )?;
+        self.store.cancel_content_uploads_for_inode(cand.inode)?;
+        if let Some(rec) = self.store.get_conflict(id)? {
+            self.tracker.emit_conflict_detected(rec);
+        }
+        warn!(inode = cand.inode, remote_id = %cand.remote_id, conflict_id = id, "conflict detected");
+        Ok(id)
     }
 
     async fn run_upload_job(&self, job: &UploadJob) -> CoreResult<bool> {
@@ -586,6 +795,7 @@ impl SyncEngine {
                 break;
             }
 
+            self.upload_limiter.acquire(buf.len() as u64).await;
             let res = self
                 .client
                 .upload_chunk(&session, offset, init.total_size, Bytes::from(buf))
@@ -638,7 +848,9 @@ impl SyncEngine {
         info!(inode = job.inode, remote_id = %remote.remote_id, "upload synced");
         Ok(())
     }
+}
 
+impl SyncEngine {
     pub async fn resolve_conflict(
         &self,
         conflict_id: i64,
@@ -852,16 +1064,15 @@ impl SyncEngine {
         let poller = self.clone();
         let cancel_poll = cancel.clone();
         tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(poller.poll_interval);
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
+                let interval = Duration::from_secs(poller.poll_interval_secs());
                 tokio::select! {
                     _ = cancel_poll.cancelled() => break,
-                    _ = ticker.tick() => {
-                        if let Err(e) = poller.poll_once().await {
-                            warn!(account = %poller.account_id, error = %e, "poll_once failed");
-                        }
-                    }
+                    _ = poller.poll_notify.notified() => {}
+                    _ = tokio::time::sleep(interval) => {}
+                }
+                if let Err(e) = poller.poll_once().await {
+                    warn!(account = %poller.account_id, error = %e, "poll_once failed");
                 }
             }
         });

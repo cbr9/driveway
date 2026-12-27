@@ -11,6 +11,7 @@ use tracing::debug;
 use uuid::Uuid;
 
 use driveway_core::error::{CoreError, CoreResult};
+use driveway_core::throttle::BandwidthLimiter;
 use driveway_gdrive::GDriveClient;
 use driveway_store::{CacheStats, NodeRow, Store};
 
@@ -65,6 +66,7 @@ pub struct BlockCache {
     pending_chunk_touches: Arc<std::sync::Mutex<HashMap<ChunkKey, i64>>>,
     pending_node_touches: Arc<std::sync::Mutex<HashMap<u64, i64>>>,
     prefetch_sem: Arc<Semaphore>,
+    download_limiter: Arc<BandwidthLimiter>,
 }
 
 impl BlockCache {
@@ -93,7 +95,21 @@ impl BlockCache {
             pending_chunk_touches: Arc::new(std::sync::Mutex::new(HashMap::new())),
             pending_node_touches: Arc::new(std::sync::Mutex::new(HashMap::new())),
             prefetch_sem: Arc::new(Semaphore::new(4)),
+            download_limiter: Arc::new(BandwidthLimiter::unlimited()),
         })
+    }
+
+    pub fn with_download_limiter(mut self, limiter: Arc<BandwidthLimiter>) -> Self {
+        self.download_limiter = limiter;
+        self
+    }
+
+    pub fn set_download_limit_kbps(&self, kbps: u64) {
+        self.download_limiter.set_limit_kbps(kbps);
+    }
+
+    pub fn download_limit_kbps(&self) -> u64 {
+        self.download_limiter.limit_kbps()
     }
 
     pub fn with_readahead(mut self, chunks: u64) -> Self {
@@ -314,6 +330,7 @@ impl BlockCache {
         let client = self.client.clone();
         let in_flight = self.in_flight.clone();
         let node_clone = node.clone();
+        let dl_limiter = self.download_limiter.clone();
         tokio::spawn(async move {
             let _permit = permit;
             let _ = ensure_chunks_present_with(
@@ -321,6 +338,7 @@ impl BlockCache {
                 chunk_size,
                 &store,
                 &client,
+                &dl_limiter,
                 &in_flight,
                 &node_clone,
                 pf_start,
@@ -341,6 +359,7 @@ impl BlockCache {
             self.chunk_size,
             &self.store,
             &self.client,
+            &self.download_limiter,
             &self.in_flight,
             node,
             first_chunk,
@@ -632,6 +651,7 @@ async fn ensure_chunks_present_with(
     chunk_size: u64,
     store: &Store,
     client: &GDriveClient,
+    download_limiter: &BandwidthLimiter,
     in_flight: &InFlightMap,
     node: &NodeRow,
     first_chunk: u64,
@@ -679,6 +699,7 @@ async fn ensure_chunks_present_with(
                     chunk_size,
                     store,
                     client,
+                    download_limiter,
                     node,
                     run_start,
                     run_end,
@@ -713,6 +734,7 @@ async fn fetch_and_store_run_with(
     chunk_size: u64,
     store: &Store,
     client: &GDriveClient,
+    download_limiter: &BandwidthLimiter,
     node: &NodeRow,
     run_start: u64,
     run_end: u64,
@@ -736,6 +758,7 @@ async fn fetch_and_store_run_with(
     let payload = client
         .get_range(&node.remote_id, byte_start, byte_end_inclusive)
         .await?;
+    download_limiter.acquire(payload.len() as u64).await;
 
     let now = Utc::now().timestamp();
     let inode = node.inode;

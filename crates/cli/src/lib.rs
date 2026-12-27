@@ -637,6 +637,7 @@ pub async fn run_cli(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
                     remote_path: remote.clone(),
                     enabled: true,
                     mirror_deletions,
+                    excludes: driveway_core::ignore::default_backup_excludes(),
                 };
                 target.backup_folders.push(entry);
                 cfg.save(&cfg_path)?;

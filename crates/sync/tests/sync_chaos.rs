@@ -447,3 +447,86 @@ async fn setattr_mtime_propagates_to_remote_and_emits_invalidations() {
     assert!(saw_inode);
     assert!(saw_delete);
 }
+
+#[tokio::test]
+async fn concurrent_uploads_and_auth_required_tracking() {
+    let h = setup_harness(1024).await;
+    h.engine.full_sync().await.unwrap();
+    let req = Request::default();
+
+    for i in 0..4 {
+        let name = format!("batch-{i}.txt");
+        let created = h
+            .fs
+            .create(req, ROOT_INODE, OsStr::new(&name), 0o644, libc::O_RDWR as u32)
+            .await
+            .unwrap();
+        let body = format!("payload-{i}");
+        h.fs.write(req, created.attr.ino, created.fh, 0, body.as_bytes(), 0, 0)
+            .await
+            .unwrap();
+        h.fs.flush(req, created.attr.ino, created.fh, 0).await.unwrap();
+        h.fs.release(req, created.attr.ino, created.fh, 0, 0, true)
+            .await
+            .unwrap();
+    }
+
+    let uploaded = h.engine.drain_uploads().await.unwrap();
+    assert_eq!(uploaded, 4);
+    for i in 0..4 {
+        let f = h
+            .srv
+            .get_file_by_name(&h.srv.root_id(), &format!("batch-{i}.txt"))
+            .unwrap();
+        assert_eq!(f.content, format!("payload-{i}").as_bytes());
+    }
+
+    // Missing/revoked credentials surface auth_required = true.
+    let dir2 = tempfile::tempdir().unwrap();
+    let srv2 = MockGDriveServer::start().await;
+    let creds = Arc::new(MemoryCredentialStore::new());
+    let http = build_http_client_for_url(&srv2.base_url()).unwrap();
+    let tokens = Arc::new(TokenManager::new(
+        http.clone(),
+        srv2.base_url(),
+        "cid".into(),
+        None,
+        "acc-exp".into(),
+        creds,
+    ));
+    let client = Arc::new(GDriveClient::new(
+        http,
+        srv2.base_url(),
+        tokens,
+        RetryPolicy::fast_for_tests(),
+    ));
+    let store = Store::open_in_memory().unwrap();
+    let cache = Arc::new(
+        BlockCache::new(
+            dir2.path().join("cache"),
+            1024,
+            10240,
+            5120,
+            store.clone(),
+            client.clone(),
+        )
+        .unwrap(),
+    );
+    let tracker = Arc::new(TransferTracker::new("acc-exp".into()));
+    let engine = SyncEngine::new(
+        "acc-exp".into(),
+        true,
+        true,
+        1024,
+        Duration::from_secs(60),
+        store,
+        cache,
+        client,
+        Arc::new(Notify::new()),
+        tracker.clone(),
+    );
+    let err = engine.full_sync().await.unwrap_err();
+    assert!(matches!(err, driveway_core::error::CoreError::AuthRequired(_)));
+    assert!(tracker.state().auth_required);
+    assert!(!tracker.state().online);
+}

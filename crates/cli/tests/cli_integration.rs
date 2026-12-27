@@ -69,6 +69,9 @@ async fn cli_commands_drive_live_daemon() {
         chunk_size_bytes: 512,
         upload_chunk_bytes: 256 * 1024,
         poll_interval_secs: 60,
+        upload_concurrency: 4,
+        max_upload_kbps: 0,
+        max_download_kbps: 0,
         cache_high_watermark_bytes: 1024 * 1024,
         cache_low_watermark_bytes: 512 * 1024,
         accounts: vec![AccountConfig {
