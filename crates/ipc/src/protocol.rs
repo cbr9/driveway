@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use drivevfs_core::model::{
+use driveway_core::model::{
     ConflictRecord, ConflictResolution, ConflictStatus, LocalState, NodeKind,
     PendingDeletionAction, PendingDeletionRecord, TransferStatus,
 };

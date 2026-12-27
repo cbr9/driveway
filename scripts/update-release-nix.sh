@@ -38,7 +38,7 @@ targets = data["targets"]
 x86 = targets["x86_64-linux"]
 arm = targets["aarch64-linux"]
 
-content = f"""# Pre-built GitHub Release metadata consumed by flake.nix (`drivevfs-bin`).
+content = f"""# Pre-built GitHub Release metadata consumed by flake.nix (`driveway-bin`).
 # After pushing a tagged release (e.g. v0.1.0), update this file with:
 #   ./scripts/update-release-nix.sh <owner/repo> v0.1.0
 {{

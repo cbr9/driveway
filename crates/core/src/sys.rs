@@ -78,7 +78,7 @@ mod tests {
 
     #[test]
     fn parses_uid_gid_from_proc_status() {
-        let sample = "Name:\tdrivevfs\nUid:\t1000\t1000\t1000\t1000\nGid:\t100\t100\t100\t100\n";
+        let sample = "Name:\tdriveway\nUid:\t1000\t1000\t1000\t1000\nGid:\t100\t100\t100\t100\n";
         assert_eq!(parse_proc_status_uid_gid(sample), Some((1000, 100)));
         assert_eq!(parse_proc_status_uid_gid("Name:\tfoo\n"), None);
     }

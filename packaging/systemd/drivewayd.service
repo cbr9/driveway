@@ -1,11 +1,11 @@
 [Unit]
-Description=drivevfs — On-demand Google Drive FUSE daemon
+Description=driveway — On-demand Google Drive FUSE daemon
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/drivevfsd
+ExecStart=/usr/bin/drivewayd
 Restart=on-failure
 RestartSec=5
 Environment=RUST_LOG=info

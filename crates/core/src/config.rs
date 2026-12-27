@@ -174,28 +174,28 @@ impl Default for Config {
 pub fn default_config_path() -> PathBuf {
     dirs::config_dir()
         .unwrap_or_else(|| PathBuf::from(".config"))
-        .join("drivevfs")
+        .join("driveway")
         .join("config.toml")
 }
 
 pub fn default_cache_dir() -> PathBuf {
     dirs::cache_dir()
         .unwrap_or_else(|| PathBuf::from(".cache"))
-        .join("drivevfs")
+        .join("driveway")
 }
 
 pub fn default_data_dir() -> PathBuf {
     dirs::data_local_dir()
         .unwrap_or_else(|| PathBuf::from(".local/share"))
-        .join("drivevfs")
+        .join("driveway")
 }
 
 pub fn default_ipc_socket_path() -> PathBuf {
     dirs::runtime_dir()
         .or_else(dirs::cache_dir)
         .unwrap_or_else(|| PathBuf::from("/tmp"))
-        .join("drivevfs")
-        .join("drivevfsd.sock")
+        .join("driveway")
+        .join("drivewayd.sock")
 }
 
 impl Config {
@@ -285,7 +285,7 @@ mod tests {
         let mut cfg = Config {
             cache_dir: dir.path().join("cache"),
             data_dir: dir.path().join("data"),
-            ipc_socket_path: dir.path().join("drivevfsd.sock"),
+            ipc_socket_path: dir.path().join("drivewayd.sock"),
             ..Config::default()
         };
         cfg.upsert_account(AccountConfig {

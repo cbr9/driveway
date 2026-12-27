@@ -3,24 +3,24 @@ use std::sync::Arc;
 
 use clap::{Parser, Subcommand, ValueEnum};
 
-use drivevfs_core::config::{
+use driveway_core::config::{
     default_backup_remote_path, default_config_path, make_backup_id, AccountConfig,
     BackupFolderConfig, Config, DEFAULT_API_BASE_URL, DEFAULT_OAUTH_BASE_URL,
 };
-use drivevfs_core::credentials::{CredentialStore, FileCredentialStore};
-use drivevfs_core::model::{ConflictResolution, PendingDeletionAction};
-use drivevfs_ipc::IpcClient;
-use drivevfs_gdrive::{
+use driveway_core::credentials::{CredentialStore, FileCredentialStore};
+use driveway_core::model::{ConflictResolution, PendingDeletionAction};
+use driveway_ipc::IpcClient;
+use driveway_gdrive::{
     build_http_client_for_url, run_pkce_loopback_login, KeyringCredentialStore,
 };
 
 #[derive(Debug, Parser)]
-#[command(name = "drivevfs", about = "CLI for the drivevfs on-demand Google Drive client")]
+#[command(name = "driveway", about = "CLI for the driveway on-demand Google Drive client")]
 pub struct Cli {
     #[arg(long, global = true, help = "Override path to config.toml")]
     pub config: Option<PathBuf>,
 
-    #[arg(long, global = true, help = "Override Unix socket path of drivevfsd")]
+    #[arg(long, global = true, help = "Override Unix socket path of drivewayd")]
     pub socket: Option<PathBuf>,
 
     #[arg(long, global = true, help = "Emit machine-readable JSON output")]

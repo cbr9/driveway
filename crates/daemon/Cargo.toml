@@ -1,24 +1,24 @@
 [package]
-name = "drivevfs-daemon"
+name = "driveway-daemon"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "drivevfsd"
+name = "drivewayd"
 path = "src/main.rs"
 
 [dependencies]
 async-trait.workspace = true
 chrono.workspace = true
 clap.workspace = true
-drivevfs-cache.workspace = true
-drivevfs-core.workspace = true
-drivevfs-ipc.workspace = true
-drivevfs-gdrive.workspace = true
-drivevfs-store.workspace = true
-drivevfs-sync.workspace = true
-drivevfs-vfs.workspace = true
+driveway-cache.workspace = true
+driveway-core.workspace = true
+driveway-ipc.workspace = true
+driveway-gdrive.workspace = true
+driveway-store.workspace = true
+driveway-sync.workspace = true
+driveway-vfs.workspace = true
 fuse3.workspace = true
 md5.workspace = true
 serde_json.workspace = true
@@ -28,7 +28,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [dev-dependencies]
-drivevfs-mock-gdrive.workspace = true
+driveway-mock-gdrive.workspace = true
 libc.workspace = true
 tempfile.workspace = true
 

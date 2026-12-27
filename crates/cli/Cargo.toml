@@ -1,25 +1,25 @@
 [package]
-name = "drivevfs-cli"
+name = "driveway-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "drivevfs"
+name = "driveway"
 path = "src/main.rs"
 
 [dependencies]
 clap.workspace = true
-drivevfs-core.workspace = true
-drivevfs-ipc.workspace = true
-drivevfs-gdrive.workspace = true
+driveway-core.workspace = true
+driveway-ipc.workspace = true
+driveway-gdrive.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
 chrono.workspace = true
-drivevfs-daemon.workspace = true
-drivevfs-mock-gdrive.workspace = true
+driveway-daemon.workspace = true
+driveway-mock-gdrive.workspace = true
 tempfile.workspace = true
 tokio-util.workspace = true
 

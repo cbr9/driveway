@@ -2,11 +2,11 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use drivevfs_core::model::{
+use driveway_core::model::{
     ConflictRecord, ConflictResolution, LocalState, PendingDeletionAction, PendingDeletionRecord,
     TransferStatus,
 };
-use drivevfs_ipc::{
+use driveway_ipc::{
     AccountStatus, BackupFolderStatus, CacheStatsReport, IpcEvent, NodeSummary, PruneResult,
 };
 
@@ -29,7 +29,7 @@ impl GuiPrefs {
     pub fn default_path() -> PathBuf {
         dirs::config_dir()
             .unwrap_or_else(|| PathBuf::from(".config"))
-            .join("drivevfs")
+            .join("driveway")
             .join("gui.json")
     }
 
@@ -264,7 +264,7 @@ impl GuiState {
             cache_stats: Vec::new(),
             high_mb_input: "5120".into(),
             low_mb_input: "4096".into(),
-            status_banner: "Connecting to drivevfsd…".into(),
+            status_banner: "Connecting to drivewayd…".into(),
             banner_is_error: false,
             connected: false,
         }
@@ -522,7 +522,7 @@ impl GuiState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use drivevfs_core::model::NodeKind;
+    use driveway_core::model::NodeKind;
 
     fn sample_node(name: &str, state: LocalState, pinned: bool, dirty: bool) -> NodeSummary {
         NodeSummary {
@@ -657,7 +657,7 @@ mod tests {
 
     #[test]
     fn gui_prefs_roundtrip_and_live_ipc_events() {
-        use drivevfs_core::model::{ConflictStatus, TransferDirection, TransferState};
+        use driveway_core::model::{ConflictStatus, TransferDirection, TransferState};
 
         let dir = tempfile::tempdir().unwrap();
         let prefs_path = dir.path().join("gui.json");
@@ -743,7 +743,7 @@ mod tests {
 
     #[test]
     fn handles_deletions_tab_and_pending_deletion_events() {
-        use drivevfs_core::model::PendingDeletionStatus;
+        use driveway_core::model::PendingDeletionStatus;
 
         assert_eq!(Tab::from_index(1), Tab::Backups);
         assert_eq!(Tab::from_index(2), Tab::Activity);

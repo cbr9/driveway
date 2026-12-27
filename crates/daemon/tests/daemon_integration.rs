@@ -1,15 +1,15 @@
 use std::sync::Arc;
 
 use chrono::Utc;
-use drivevfs_core::config::{AccountConfig, Config};
-use drivevfs_core::credentials::{CredentialStore, MemoryCredentialStore};
-use drivevfs_core::model::{
+use driveway_core::config::{AccountConfig, Config};
+use driveway_core::credentials::{CredentialStore, MemoryCredentialStore};
+use driveway_core::model::{
     ConflictResolution, OAuthTokens, PendingDeletionAction, ROOT_INODE,
 };
-use drivevfs_daemon::{ingest_offline_mount_files, DaemonController};
-use drivevfs_ipc::{IpcClient, IpcServer};
-use drivevfs_mock_gdrive::MockGDriveServer;
-use drivevfs_gdrive::RetryPolicy;
+use driveway_daemon::{ingest_offline_mount_files, DaemonController};
+use driveway_ipc::{IpcClient, IpcServer};
+use driveway_mock_gdrive::MockGDriveServer;
+use driveway_gdrive::RetryPolicy;
 use fuse3::raw::{Filesystem, Request};
 use std::ffi::OsStr;
 use tokio_util::sync::CancellationToken;
@@ -38,7 +38,7 @@ async fn multi_account_daemon_serves_all_ipc_operations() {
             .unwrap();
     }
 
-    let sock = dir.path().join("drivevfsd.sock");
+    let sock = dir.path().join("drivewayd.sock");
     let cfg = Config {
         cache_dir: dir.path().join("cache"),
         data_dir: dir.path().join("data"),
@@ -306,7 +306,7 @@ async fn set_cache_limits_persists_and_reload_config_updates_accounts() {
         if let Ok(Some(ev)) =
             tokio::time::timeout(std::time::Duration::from_millis(200), events.recv()).await
         {
-            if matches!(ev, drivevfs_ipc::IpcEvent::AccountsChanged) {
+            if matches!(ev, driveway_ipc::IpcEvent::AccountsChanged) {
                 saw_accounts_changed = true;
                 break;
             }
@@ -475,7 +475,7 @@ async fn move_mount_relocates_folder_and_persists_config() {
         if let Ok(Some(ev)) =
             tokio::time::timeout(std::time::Duration::from_millis(200), events.recv()).await
         {
-            if matches!(ev, drivevfs_ipc::IpcEvent::AccountsChanged) {
+            if matches!(ev, driveway_ipc::IpcEvent::AccountsChanged) {
                 saw_change = true;
                 break;
             }
@@ -690,7 +690,7 @@ async fn local_folder_backup_syncs_new_and_modified_files_without_touching_origi
 
     let backups_root = srv.get_file_by_name(&srv.root_id(), "Backups").unwrap();
     let host_dir = srv
-        .get_file_by_name(&backups_root.id, &drivevfs_core::sys::current_hostname())
+        .get_file_by_name(&backups_root.id, &driveway_core::sys::current_hostname())
         .unwrap();
     let docs_remote = srv.get_file_by_name(&host_dir.id, "Documents").unwrap();
     assert_eq!(

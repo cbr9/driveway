@@ -8,7 +8,7 @@ use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, warn};
 
-use drivevfs_core::error::{CoreError, CoreResult};
+use driveway_core::error::{CoreError, CoreResult};
 
 use crate::protocol::{IpcEvent, IpcRequest, IpcResponse};
 

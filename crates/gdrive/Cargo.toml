@@ -1,5 +1,5 @@
 [package]
-name = "drivevfs-gdrive"
+name = "driveway-gdrive"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,7 +9,7 @@ async-trait.workspace = true
 base64.workspace = true
 bytes.workspace = true
 chrono.workspace = true
-drivevfs-core.workspace = true
+driveway-core.workspace = true
 oo7.workspace = true
 rand.workspace = true
 reqwest.workspace = true
@@ -22,7 +22,7 @@ tracing.workspace = true
 url.workspace = true
 
 [dev-dependencies]
-drivevfs-mock-gdrive.workspace = true
+driveway-mock-gdrive.workspace = true
 md5.workspace = true
 
 [lints]

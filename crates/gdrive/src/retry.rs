@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use tracing::warn;
 
-use drivevfs_core::error::{CoreError, CoreResult};
+use driveway_core::error::{CoreError, CoreResult};
 
 #[derive(Debug, Clone)]
 pub struct RetryPolicy {

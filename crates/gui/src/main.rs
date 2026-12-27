@@ -6,12 +6,12 @@ use std::time::Duration;
 use clap::Parser;
 use tracing_subscriber::EnvFilter;
 
-use drivevfs_core::config::{default_config_path, Config};
-use drivevfs_gui::tray::{spawn_tray_graceful, TrayCommand, DriveTray};
-use drivevfs_ipc::{IpcClient, IpcEvent};
+use driveway_core::config::{default_config_path, Config};
+use driveway_gui::tray::{spawn_tray_graceful, TrayCommand, DriveTray};
+use driveway_ipc::{IpcClient, IpcEvent};
 
 #[derive(Debug, Parser)]
-#[command(name = "drivevfs-gui", about = "Desktop tray and management UI for drivevfs")]
+#[command(name = "driveway-gui", about = "Desktop tray and management UI for driveway")]
 struct Args {
     #[arg(long)]
     config: Option<PathBuf>,
@@ -59,7 +59,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
 
-    drivevfs_gui::gnome::run(sock, cfg_path, tray_rx, tray_active)?;
+    driveway_gui::gnome::run(sock, cfg_path, tray_rx, tray_active)?;
     Ok(())
 }
 

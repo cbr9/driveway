@@ -7,10 +7,10 @@ use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use drivevfs_core::disambiguate::{disambiguate_siblings, sanitize_name, SiblingEntry};
-use drivevfs_core::error::{CoreError, CoreResult};
-use drivevfs_core::gdoc::render_gdoc_desktop_stub;
-use drivevfs_core::model::{
+use driveway_core::disambiguate::{disambiguate_siblings, sanitize_name, SiblingEntry};
+use driveway_core::error::{CoreError, CoreResult};
+use driveway_core::gdoc::render_gdoc_desktop_stub;
+use driveway_core::model::{
     ConflictRecord, ConflictStatus, LocalState, NodeKind, PendingDeletionRecord,
     PendingDeletionStatus, RemoteNode, SharedDrive, FIRST_DYNAMIC_INODE, ROOT_INODE,
     SHARED_DRIVES_DIR_NAME, SHARED_DRIVES_REMOTE_ID, SHARED_DRIVES_ROOT_INODE,
@@ -372,7 +372,7 @@ impl Store {
                 .map_err(db_err)?;
             } else {
                 let inode = alloc_inode(&tx)?;
-                let temp_display = format!("__drivevfs_tmp__{inode}");
+                let temp_display = format!("__driveway_tmp__{inode}");
                 tx.execute(
                     "INSERT INTO nodes (
                         inode, remote_id, parent_remote_id, parent_inode, drive_id,
@@ -478,7 +478,7 @@ impl Store {
                     invalidated_inodes.insert(ex.inode);
                 }
                 let temp_display = if entry_changed {
-                    format!("__drivevfs_tmp__{}", ex.inode)
+                    format!("__driveway_tmp__{}", ex.inode)
                 } else {
                     ex.display_name.clone()
                 };
@@ -540,7 +540,7 @@ impl Store {
                 if let Some(np) = parent_inode {
                     affected_parents.insert(np);
                 }
-                let temp_display = format!("__drivevfs_tmp__{inode}");
+                let temp_display = format!("__driveway_tmp__{inode}");
 
                 tx.execute(
                     "INSERT INTO nodes (
@@ -680,7 +680,7 @@ impl Store {
             }
 
             if let Some(pi) = resolved {
-                let temp_display = format!("__drivevfs_tmp__{inode}");
+                let temp_display = format!("__driveway_tmp__{inode}");
                 tx.execute(
                     "UPDATE nodes SET parent_inode = ?1, display_name = ?2 WHERE inode = ?3",
                     params![pi as i64, temp_display, inode as i64],
@@ -739,7 +739,7 @@ impl Store {
         let new_gen = ex.generation + 1;
         let effective_size = effective_node_size(node);
         let new_parent_inode = resolve_parent_inode_tx(&tx, node)?.or(ex.parent_inode);
-        let temp_display = format!("__drivevfs_tmp__{}", ex.inode);
+        let temp_display = format!("__driveway_tmp__{}", ex.inode);
         let next_state = if ex.pinned {
             LocalState::Pinned
         } else {
@@ -854,7 +854,7 @@ impl Store {
         let inode = alloc_inode(&tx)?;
         let remote_id = format!("local:{}", Uuid::new_v4());
         let clean_name = sanitize_name(name);
-        let temp_display = format!("__drivevfs_tmp__{inode}");
+        let temp_display = format!("__driveway_tmp__{inode}");
 
         tx.execute(
             "INSERT INTO nodes (
@@ -935,7 +935,7 @@ impl Store {
         .map_err(db_err)?;
 
         let clean_name = sanitize_name(new_name);
-        let temp_display = format!("__drivevfs_tmp__{local_inode}");
+        let temp_display = format!("__driveway_tmp__{local_inode}");
         let pinned = local.pinned || replaced.pinned;
         tx.execute(
             "UPDATE nodes SET
@@ -1018,7 +1018,7 @@ impl Store {
             .ok_or_else(|| CoreError::NotFound(format!("parent inode {new_parent_inode}")))?;
 
         let clean_name = sanitize_name(new_name);
-        let temp_display = format!("__drivevfs_tmp__{inode}");
+        let temp_display = format!("__driveway_tmp__{inode}");
 
         tx.execute(
             "UPDATE nodes SET
@@ -1085,7 +1085,7 @@ impl Store {
                 break;
             };
             if pnode.trashed {
-                let tmp = format!("__drivevfs_tmp__{}", pnode.inode);
+                let tmp = format!("__driveway_tmp__{}", pnode.inode);
                 tx.execute(
                     "UPDATE nodes SET trashed = 0, display_name = ?1 WHERE inode = ?2",
                     params![tmp, pnode.inode as i64],
@@ -1098,7 +1098,7 @@ impl Store {
             cur_parent = pnode.parent_inode;
         }
 
-        let tmp = format!("__drivevfs_tmp__{inode}");
+        let tmp = format!("__driveway_tmp__{inode}");
         tx.execute(
             "UPDATE nodes SET trashed = 0, display_name = ?1 WHERE inode = ?2",
             params![tmp, inode as i64],
@@ -2177,7 +2177,7 @@ fn recompute_sibling_names(tx: &Transaction<'_>, parent_inode: u64) -> CoreResul
 
     // Two-pass rename avoids transient UNIQUE constraint violations when siblings swap names.
     for (inode, _) in &updates {
-        let tmp = format!("__drivevfs_tmp__{inode}");
+        let tmp = format!("__driveway_tmp__{inode}");
         tx.execute(
             "UPDATE nodes SET display_name = ?1 WHERE inode = ?2",
             params![tmp, *inode as i64],

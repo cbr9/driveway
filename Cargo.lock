@@ -516,15 +516,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "drivevfs-cache"
+name = "driveway-cache"
 version = "0.1.0"
 dependencies = [
  "bytes",
  "chrono",
- "drivevfs-core",
- "drivevfs-gdrive",
- "drivevfs-mock-gdrive",
- "drivevfs-store",
+ "driveway-core",
+ "driveway-gdrive",
+ "driveway-mock-gdrive",
+ "driveway-store",
  "md5",
  "tempfile",
  "tokio",
@@ -533,16 +533,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "drivevfs-cli"
+name = "driveway-cli"
 version = "0.1.0"
 dependencies = [
  "chrono",
  "clap",
- "drivevfs-core",
- "drivevfs-daemon",
- "drivevfs-gdrive",
- "drivevfs-ipc",
- "drivevfs-mock-gdrive",
+ "driveway-core",
+ "driveway-daemon",
+ "driveway-gdrive",
+ "driveway-ipc",
+ "driveway-mock-gdrive",
  "serde_json",
  "tempfile",
  "tokio",
@@ -550,7 +550,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "drivevfs-core"
+name = "driveway-core"
 version = "0.1.0"
 dependencies = [
  "async-trait",
@@ -566,20 +566,20 @@ dependencies = [
 ]
 
 [[package]]
-name = "drivevfs-daemon"
+name = "driveway-daemon"
 version = "0.1.0"
 dependencies = [
  "async-trait",
  "chrono",
  "clap",
- "drivevfs-cache",
- "drivevfs-core",
- "drivevfs-gdrive",
- "drivevfs-ipc",
- "drivevfs-mock-gdrive",
- "drivevfs-store",
- "drivevfs-sync",
- "drivevfs-vfs",
+ "driveway-cache",
+ "driveway-core",
+ "driveway-gdrive",
+ "driveway-ipc",
+ "driveway-mock-gdrive",
+ "driveway-store",
+ "driveway-sync",
+ "driveway-vfs",
  "fuse3",
  "libc",
  "md5",
@@ -592,15 +592,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "drivevfs-gdrive"
+name = "driveway-gdrive"
 version = "0.1.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
  "bytes",
  "chrono",
- "drivevfs-core",
- "drivevfs-mock-gdrive",
+ "driveway-core",
+ "driveway-mock-gdrive",
  "md5",
  "oo7",
  "rand 0.9.5",
@@ -615,7 +615,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "drivevfs-gui"
+name = "driveway-gui"
 version = "0.1.0"
 dependencies = [
  "async-channel",
@@ -623,9 +623,9 @@ dependencies = [
  "chrono",
  "clap",
  "dirs",
- "drivevfs-core",
- "drivevfs-gdrive",
- "drivevfs-ipc",
+ "driveway-core",
+ "driveway-gdrive",
+ "driveway-ipc",
  "gtk4",
  "ksni",
  "libadwaita",
@@ -639,11 +639,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "drivevfs-ipc"
+name = "driveway-ipc"
 version = "0.1.0"
 dependencies = [
  "async-trait",
- "drivevfs-core",
+ "driveway-core",
  "serde",
  "serde_json",
  "tempfile",
@@ -653,13 +653,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "drivevfs-mock-gdrive"
+name = "driveway-mock-gdrive"
 version = "0.1.0"
 dependencies = [
  "axum",
  "bytes",
  "chrono",
- "drivevfs-core",
+ "driveway-core",
  "md5",
  "serde",
  "serde_json",
@@ -668,11 +668,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "drivevfs-store"
+name = "driveway-store"
 version = "0.1.0"
 dependencies = [
  "chrono",
- "drivevfs-core",
+ "driveway-core",
  "rusqlite",
  "serde",
  "serde_json",
@@ -681,17 +681,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "drivevfs-sync"
+name = "driveway-sync"
 version = "0.1.0"
 dependencies = [
  "bytes",
  "chrono",
- "drivevfs-cache",
- "drivevfs-core",
- "drivevfs-gdrive",
- "drivevfs-mock-gdrive",
- "drivevfs-store",
- "drivevfs-vfs",
+ "driveway-cache",
+ "driveway-core",
+ "driveway-gdrive",
+ "driveway-mock-gdrive",
+ "driveway-store",
+ "driveway-vfs",
  "fuse3",
  "libc",
  "md5",
@@ -704,16 +704,16 @@ dependencies = [
 ]
 
 [[package]]
-name = "drivevfs-vfs"
+name = "driveway-vfs"
 version = "0.1.0"
 dependencies = [
  "bytes",
  "chrono",
- "drivevfs-cache",
- "drivevfs-core",
- "drivevfs-gdrive",
- "drivevfs-mock-gdrive",
- "drivevfs-store",
+ "driveway-cache",
+ "driveway-core",
+ "driveway-gdrive",
+ "driveway-mock-gdrive",
+ "driveway-store",
  "fuse3",
  "futures-util",
  "libc",

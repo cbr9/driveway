@@ -59,7 +59,7 @@ jobs:
           VERSION="${TAG#v}"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-          echo "artifact=drivevfs-${VERSION}-${{ matrix.target }}.tar.gz" >> "$GITHUB_OUTPUT"
+          echo "artifact=driveway-${VERSION}-${{ matrix.target }}.tar.gz" >> "$GITHUB_OUTPUT"
 
       - name: Build release binaries
         run: cargo build --release --workspace --locked --target ${{ matrix.target }}
@@ -70,7 +70,7 @@ jobs:
           VERSION="${{ steps.meta.outputs.version }}"
           TARGET="${{ matrix.target }}"
           NIX_SYS="${{ matrix.nix_system }}"
-          STAGE="dist/drivevfs-${VERSION}-${TARGET}"
+          STAGE="dist/driveway-${VERSION}-${TARGET}"
           TARBALL="dist/${{ steps.meta.outputs.artifact }}"
           rm -rf dist && mkdir -p \
             "$STAGE/bin" \
@@ -78,20 +78,20 @@ jobs:
             "$STAGE/share/icons/hicolor/scalable/apps" \
             "$STAGE/lib/systemd/user"
 
-          for bin in drivevfsd drivevfs drivevfs-gui; do
+          for bin in drivewayd driveway driveway-gui; do
             install -Dm755 "target/${TARGET}/release/${bin}" "$STAGE/bin/${bin}"
             strip "$STAGE/bin/${bin}"
           done
 
-          install -Dm644 packaging/desktop/dev.drivevfs.Gui.desktop \
-            "$STAGE/share/applications/dev.drivevfs.Gui.desktop"
-          install -Dm644 packaging/icons/dev.drivevfs.Gui.svg \
-            "$STAGE/share/icons/hicolor/scalable/apps/dev.drivevfs.Gui.svg"
-          install -Dm644 packaging/systemd/drivevfsd.service \
-            "$STAGE/lib/systemd/user/drivevfsd.service"
+          install -Dm644 packaging/desktop/dev.driveway.Gui.desktop \
+            "$STAGE/share/applications/dev.driveway.Gui.desktop"
+          install -Dm644 packaging/icons/dev.driveway.Gui.svg \
+            "$STAGE/share/icons/hicolor/scalable/apps/dev.driveway.Gui.svg"
+          install -Dm644 packaging/systemd/drivewayd.service \
+            "$STAGE/lib/systemd/user/drivewayd.service"
           install -Dm644 README.md "$STAGE/README.md"
 
-          tar -C dist -czf "$TARBALL" "drivevfs-${VERSION}-${TARGET}"
+          tar -C dist -czf "$TARBALL" "driveway-${VERSION}-${TARGET}"
 
           SHA256="$(sha256sum "$TARBALL" | awk '{print $1}')"
           SRI="sha256-$(openssl dgst -sha256 -binary "$TARBALL" | openssl base64 -A)"

@@ -4,8 +4,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::mpsc;
 
-use drivevfs_core::error::{CoreError, CoreResult};
-use drivevfs_core::model::{
+use driveway_core::error::{CoreError, CoreResult};
+use driveway_core::model::{
     ConflictRecord, ConflictResolution, PendingDeletionAction, PendingDeletionRecord,
     TransferStatus,
 };

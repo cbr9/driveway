@@ -6,10 +6,10 @@ use reqwest::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE
 use reqwest::{Method, Response, StatusCode};
 use serde_json::json;
 
-use drivevfs_core::config::DEFAULT_API_BASE_URL;
-use drivevfs_core::error::{CoreError, CoreResult};
-use drivevfs_core::gdoc::GOOGLE_FOLDER_MIME;
-use drivevfs_core::model::{
+use driveway_core::config::DEFAULT_API_BASE_URL;
+use driveway_core::error::{CoreError, CoreResult};
+use driveway_core::gdoc::GOOGLE_FOLDER_MIME;
+use driveway_core::model::{
     AccountInfo, ChangeEvent, ChangeListPage, FileListPage, RemoteNode, ResumableUploadInit,
     SharedDrive, UploadChunkResult, UploadSession,
 };

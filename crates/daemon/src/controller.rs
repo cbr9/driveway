@@ -13,23 +13,23 @@ use tokio::sync::{broadcast, Mutex, Notify};
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
-use drivevfs_cache::BlockCache;
-use drivevfs_core::config::{
+use driveway_cache::BlockCache;
+use driveway_core::config::{
     default_backup_remote_path, make_backup_id, AccountConfig, BackupFolderConfig, Config,
 };
-use drivevfs_core::credentials::{CredentialStore, FileCredentialStore};
-use drivevfs_core::error::{CoreError, CoreResult};
-use drivevfs_core::model::{NodeKind, ROOT_INODE};
-use drivevfs_gdrive::{
+use driveway_core::credentials::{CredentialStore, FileCredentialStore};
+use driveway_core::error::{CoreError, CoreResult};
+use driveway_core::model::{NodeKind, ROOT_INODE};
+use driveway_gdrive::{
     build_http_client_for_url, GDriveClient, KeyringCredentialStore, RetryPolicy, TokenManager,
 };
-use drivevfs_ipc::{
+use driveway_ipc::{
     AccountStatus, BackupFolderStatus, CacheStatsReport, DaemonService, IpcEvent, IpcRequest,
     IpcResponse, NodeSummary, PruneResult,
 };
-use drivevfs_store::{BackupFileRow, Store, UploadOpKind};
-use drivevfs_sync::{SyncEngine, SyncEvent, TransferTracker};
-use drivevfs_vfs::{cleanup_stale_mount, mount_unprivileged, DriveFs};
+use driveway_store::{BackupFileRow, Store, UploadOpKind};
+use driveway_sync::{SyncEngine, SyncEvent, TransferTracker};
+use driveway_vfs::{cleanup_stale_mount, mount_unprivileged, DriveFs};
 
 type BackupMetaMap = HashMap<String, (Option<i64>, Option<String>)>;
 
@@ -123,7 +123,7 @@ impl DaemonController {
         let (events, _) = broadcast::channel(512);
         let mut accounts = HashMap::new();
         let mut ordered_ids = Vec::new();
-        let (uid, gid) = drivevfs_core::sys::current_uid_gid();
+        let (uid, gid) = driveway_core::sys::current_uid_gid();
 
         for acc in &cfg.accounts {
             let creds = make_creds(cfg, acc, &override_creds);
@@ -1063,7 +1063,7 @@ fn expand_tilde_path(path: &Path) -> PathBuf {
 }
 
 /// Scans an **unmounted** mount point directory for real files/folders created while
-/// `drivevfsd` was stopped, stages them into the local dirty cache, enqueues upload jobs,
+/// `drivewayd` was stopped, stages them into the local dirty cache, enqueues upload jobs,
 /// and removes the ingested entries so FUSE can mount cleanly onto an empty directory.
 pub async fn ingest_offline_mount_files(rt: &AccountRuntime) -> CoreResult<usize> {
     let root_dir = rt.mount_point();

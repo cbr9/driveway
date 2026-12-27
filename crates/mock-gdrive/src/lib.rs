@@ -14,7 +14,7 @@ use serde_json::json;
 use tokio::net::TcpListener;
 use uuid::Uuid;
 
-use drivevfs_core::gdoc::{GOOGLE_FOLDER_MIME, GOOGLE_SHORTCUT_MIME};
+use driveway_core::gdoc::{GOOGLE_FOLDER_MIME, GOOGLE_SHORTCUT_MIME};
 
 #[derive(Debug, Clone)]
 pub struct RecordedRequest {
@@ -65,7 +65,7 @@ impl MockFile {
         });
         if self.mime_type != GOOGLE_FOLDER_MIME
             && self.mime_type != GOOGLE_SHORTCUT_MIME
-            && !drivevfs_core::gdoc::is_google_doc_mime(&self.mime_type)
+            && !driveway_core::gdoc::is_google_doc_mime(&self.mime_type)
         {
             obj["size"] = json!(self.content.len().to_string());
             if let Some(ref md5) = self.md5 {

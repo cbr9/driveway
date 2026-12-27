@@ -1,8 +1,8 @@
 use chrono::DateTime;
 use serde::Deserialize;
 
-use drivevfs_core::gdoc::{is_google_doc_mime, GOOGLE_FOLDER_MIME, GOOGLE_SHORTCUT_MIME};
-use drivevfs_core::model::{NodeKind, RemoteNode, SharedDrive};
+use driveway_core::gdoc::{is_google_doc_mime, GOOGLE_FOLDER_MIME, GOOGLE_SHORTCUT_MIME};
+use driveway_core::model::{NodeKind, RemoteNode, SharedDrive};
 
 pub const DRIVE_FILE_FIELDS: &str = "id,name,mimeType,parents,driveId,size,modifiedTime,createdTime,md5Checksum,headRevisionId,version,trashed,capabilities(canEdit),shortcutDetails(targetId,targetMimeType),webViewLink,sharedWithMeTime";
 

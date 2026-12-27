@@ -1,11 +1,11 @@
 use async_trait::async_trait;
 use oo7::Keyring;
 
-use drivevfs_core::credentials::CredentialStore;
-use drivevfs_core::error::{CoreError, CoreResult};
-use drivevfs_core::model::OAuthTokens;
+use driveway_core::credentials::CredentialStore;
+use driveway_core::error::{CoreError, CoreResult};
+use driveway_core::model::OAuthTokens;
 
-const SERVICE_ATTR: &str = "drivevfs";
+const SERVICE_ATTR: &str = "driveway";
 
 #[derive(Debug, Default, Clone)]
 pub struct KeyringCredentialStore;
@@ -49,7 +49,7 @@ impl CredentialStore for KeyringCredentialStore {
             .map_err(|e| CoreError::AuthRequired(format!("secret service unavailable: {e}")))?;
         let data = serde_json::to_vec(tokens)
             .map_err(|e| CoreError::Other(format!("serialize token error: {e}")))?;
-        let label = format!("drivevfs OAuth token ({account_id})");
+        let label = format!("driveway OAuth token ({account_id})");
         let attrs = Self::attrs(account_id);
         keyring
             .create_item(&label, &attrs.as_slice(), data, true)

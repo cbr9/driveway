@@ -1,11 +1,11 @@
 [package]
-name = "drivevfs-gui"
+name = "driveway-gui"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [[bin]]
-name = "drivevfs-gui"
+name = "driveway-gui"
 path = "src/main.rs"
 
 [dependencies]
@@ -13,9 +13,9 @@ async-channel.workspace = true
 chrono.workspace = true
 clap.workspace = true
 dirs.workspace = true
-drivevfs-core.workspace = true
-drivevfs-gdrive.workspace = true
-drivevfs-ipc.workspace = true
+driveway-core.workspace = true
+driveway-gdrive.workspace = true
+driveway-ipc.workspace = true
 gtk4.workspace = true
 ksni.workspace = true
 libadwaita.workspace = true

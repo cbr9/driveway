@@ -3,16 +3,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chrono::Utc;
-use drivevfs_cache::BlockCache;
-use drivevfs_core::credentials::{CredentialStore, MemoryCredentialStore};
-use drivevfs_core::model::{ConflictResolution, OAuthTokens, ROOT_INODE};
-use drivevfs_gdrive::{
+use driveway_cache::BlockCache;
+use driveway_core::credentials::{CredentialStore, MemoryCredentialStore};
+use driveway_core::model::{ConflictResolution, OAuthTokens, ROOT_INODE};
+use driveway_gdrive::{
     build_http_client_for_url, GDriveClient, RetryPolicy, TokenManager,
 };
-use drivevfs_mock_gdrive::MockGDriveServer;
-use drivevfs_store::Store;
-use drivevfs_sync::{SyncEngine, TransferTracker};
-use drivevfs_vfs::DriveFs;
+use driveway_mock_gdrive::MockGDriveServer;
+use driveway_store::Store;
+use driveway_sync::{SyncEngine, TransferTracker};
+use driveway_vfs::DriveFs;
 use fuse3::raw::{Filesystem, Request};
 use tokio::sync::Notify;
 
@@ -433,10 +433,10 @@ async fn setattr_mtime_propagates_to_remote_and_emits_invalidations() {
     let mut saw_delete = false;
     while let Ok(ev) = inv_rx.try_recv() {
         match ev {
-            drivevfs_core::model::CacheInvalidation::Inode(ino) if ino == node.inode => {
+            driveway_core::model::CacheInvalidation::Inode(ino) if ino == node.inode => {
                 saw_inode = true;
             }
-            drivevfs_core::model::CacheInvalidation::Delete { child, .. }
+            driveway_core::model::CacheInvalidation::Delete { child, .. }
                 if child == node.inode =>
             {
                 saw_delete = true;

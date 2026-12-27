@@ -1,12 +1,12 @@
 [Desktop Entry]
 Type=Application
 Version=1.0
-Name=drivevfs
+Name=driveway
 GenericName=Google Drive Client
 Comment=Manage on-demand Google Drive mounts, offline pins, cache, conflicts, and deletions
-Exec=drivevfs-gui
-Icon=dev.drivevfs.Gui
-StartupWMClass=dev.drivevfs.Gui
+Exec=driveway-gui
+Icon=dev.driveway.Gui
+StartupWMClass=dev.driveway.Gui
 Terminal=false
 Categories=Network;FileTransfer;Utility;
 StartupNotify=true

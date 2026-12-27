@@ -18,7 +18,7 @@ members = [
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
-authors = ["drivevfs contributors"]
+authors = ["driveway contributors"]
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
@@ -57,12 +57,12 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"
 uuid = { version = "1", features = ["v4"] }
 
-drivevfs-core = { path = "crates/core" }
-drivevfs-store = { path = "crates/store" }
-drivevfs-cache = { path = "crates/cache" }
-drivevfs-mock-gdrive = { path = "crates/mock-gdrive" }
-drivevfs-gdrive = { path = "crates/gdrive" }
-drivevfs-vfs = { path = "crates/vfs" }
-drivevfs-sync = { path = "crates/sync" }
-drivevfs-ipc = { path = "crates/ipc" }
-drivevfs-daemon = { path = "crates/daemon" }
+driveway-core = { path = "crates/core" }
+driveway-store = { path = "crates/store" }
+driveway-cache = { path = "crates/cache" }
+driveway-mock-gdrive = { path = "crates/mock-gdrive" }
+driveway-gdrive = { path = "crates/gdrive" }
+driveway-vfs = { path = "crates/vfs" }
+driveway-sync = { path = "crates/sync" }
+driveway-ipc = { path = "crates/ipc" }
+driveway-daemon = { path = "crates/daemon" }

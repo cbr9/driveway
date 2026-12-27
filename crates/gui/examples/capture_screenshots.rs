@@ -3,13 +3,13 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::Utc;
-use drivevfs_core::model::{
+use driveway_core::model::{
     ConflictRecord, ConflictStatus, LocalState, NodeKind, PendingDeletionRecord,
     PendingDeletionStatus, TransferDirection, TransferState, TransferStatus,
 };
-use drivevfs_gui::gnome::{capture_screenshots, ScreenshotSpec};
-use drivevfs_gui::state::{Tab, ThemePreference};
-use drivevfs_ipc::{
+use driveway_gui::gnome::{capture_screenshots, ScreenshotSpec};
+use driveway_gui::state::{Tab, ThemePreference};
+use driveway_ipc::{
     AccountStatus, BackupFolderStatus, CacheStatsReport, DaemonService, IpcEvent, IpcRequest,
     IpcResponse, IpcServer, NodeSummary,
 };

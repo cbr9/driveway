@@ -12,10 +12,10 @@ use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 use url::Url;
 
-use drivevfs_core::config::DEFAULT_OAUTH_AUTH_URL;
-use drivevfs_core::credentials::CredentialStore;
-use drivevfs_core::error::{CoreError, CoreResult};
-use drivevfs_core::model::OAuthTokens;
+use driveway_core::config::DEFAULT_OAUTH_AUTH_URL;
+use driveway_core::credentials::CredentialStore;
+use driveway_core::error::{CoreError, CoreResult};
+use driveway_core::model::OAuthTokens;
 
 pub const GOOGLE_DRIVE_SCOPE: &str = "https://www.googleapis.com/auth/drive";
 pub const DEFAULT_OAUTH_TIMEOUT: Duration = Duration::from_secs(300);
@@ -123,12 +123,12 @@ pub async fn run_pkce_loopback_login_with_options(
     if let Some(tx) = auth_url_tx {
         let _ = tx.send(auth_url.clone());
     }
-    eprintln!("Open this URL to authorize drivevfs:\n\n  {auth_url}\n");
+    eprintln!("Open this URL to authorize driveway:\n\n  {auth_url}\n");
     if open_browser {
         let _ = std::process::Command::new("xdg-open").arg(&auth_url).spawn();
     }
 
-    let html_ok = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<html><body><h2>Authorization complete</h2><p>You can close this tab and return to drivevfs.</p></body></html>";
+    let html_ok = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<html><body><h2>Authorization complete</h2><p>You can close this tab and return to driveway.</p></body></html>";
     let html_err = "HTTP/1.1 400 Bad Request\r\nContent-Type: text/html\r\nConnection: close\r\n\r\n<html><body><h2>Authorization failed</h2></body></html>";
     let http_not_found = "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
 

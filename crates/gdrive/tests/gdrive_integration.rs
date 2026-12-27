@@ -2,16 +2,16 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use chrono::Utc;
-use drivevfs_core::credentials::{CredentialStore, MemoryCredentialStore};
-use drivevfs_core::gdoc::GOOGLE_DOC_MIME;
-use drivevfs_core::model::{
+use driveway_core::credentials::{CredentialStore, MemoryCredentialStore};
+use driveway_core::gdoc::GOOGLE_DOC_MIME;
+use driveway_core::model::{
     ChangeEvent, NodeKind, OAuthTokens, ResumableUploadInit, UploadChunkResult,
 };
-use drivevfs_gdrive::{
+use driveway_gdrive::{
     build_http_client_for_url, run_pkce_loopback_login_with_options, GDriveClient, RetryPolicy,
     TokenManager,
 };
-use drivevfs_mock_gdrive::MockGDriveServer;
+use driveway_mock_gdrive::MockGDriveServer;
 
 async fn setup_client(srv: &MockGDriveServer) -> (GDriveClient, Arc<MemoryCredentialStore>) {
     let creds = Arc::new(MemoryCredentialStore::new());

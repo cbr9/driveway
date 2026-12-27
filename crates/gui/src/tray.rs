@@ -4,7 +4,7 @@ use ksni::menu::{MenuItem, StandardItem};
 use ksni::{Icon, Status, ToolTip, Tray, TrayMethods};
 use tracing::warn;
 
-use drivevfs_ipc::IpcClient;
+use driveway_ipc::IpcClient;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayCommand {
@@ -152,7 +152,7 @@ impl DriveTray {
     pub fn new(socket_path: PathBuf) -> Self {
         Self {
             badge: TrayBadge::Idle,
-            status_text: "drivevfs: Starting…".into(),
+            status_text: "driveway: Starting…".into(),
             paused: false,
             mount_point: None,
             socket_path,
@@ -176,17 +176,17 @@ impl DriveTray {
         self.paused = paused;
         self.mount_point = mount_point;
         self.badge = TrayBadge::from_status(online, paused, syncing, conflicts);
-        self.status_text = format!("drivevfs: {}", self.badge.label());
+        self.status_text = format!("driveway: {}", self.badge.label());
     }
 }
 
 impl Tray for DriveTray {
     fn id(&self) -> String {
-        "drivevfs".into()
+        "driveway".into()
     }
 
     fn title(&self) -> String {
-        "drivevfs".into()
+        "driveway".into()
     }
 
     fn status(&self) -> Status {
@@ -202,7 +202,7 @@ impl Tray for DriveTray {
 
     fn tool_tip(&self) -> ToolTip {
         ToolTip {
-            title: "drivevfs".into(),
+            title: "driveway".into(),
             description: self.status_text.clone(),
             ..Default::default()
         }
@@ -226,7 +226,7 @@ impl Tray for DriveTray {
             let tx_open = ui_tx.clone();
             items.push(
                 StandardItem {
-                    label: "Open drivevfs".into(),
+                    label: "Open driveway".into(),
                     activate: Box::new(move |_| {
                         let _ = tx_open.try_send(TrayCommand::ShowWindow);
                     }),

@@ -5,13 +5,13 @@ use clap::Parser;
 use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
-use drivevfs_core::config::{default_config_path, Config};
-use drivevfs_daemon::DaemonController;
-use drivevfs_ipc::IpcServer;
-use drivevfs_gdrive::RetryPolicy;
+use driveway_core::config::{default_config_path, Config};
+use driveway_daemon::DaemonController;
+use driveway_ipc::IpcServer;
+use driveway_gdrive::RetryPolicy;
 
 #[derive(Debug, Parser)]
-#[command(name = "drivevfsd", about = "Headless daemon for drivevfs")]
+#[command(name = "drivewayd", about = "Headless daemon for driveway")]
 struct Args {
     #[arg(long)]
     config: Option<PathBuf>,
@@ -32,7 +32,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
     let cfg_path = args.config.unwrap_or_else(default_config_path);
     let cfg = Config::load_or_default(&cfg_path)?;
-    info!(config = ?cfg_path, accounts = cfg.accounts.len(), "starting drivevfsd");
+    info!(config = ?cfg_path, accounts = cfg.accounts.len(), "starting drivewayd");
 
     let controller = Arc::new(DaemonController::from_config_with_path(
         &cfg,

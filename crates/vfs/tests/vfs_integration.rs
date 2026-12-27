@@ -2,18 +2,18 @@ use std::ffi::OsStr;
 use std::sync::Arc;
 
 use chrono::Utc;
-use drivevfs_cache::BlockCache;
-use drivevfs_core::credentials::{CredentialStore, MemoryCredentialStore};
-use drivevfs_core::gdoc::GOOGLE_DOC_MIME;
-use drivevfs_core::model::{
+use driveway_cache::BlockCache;
+use driveway_core::credentials::{CredentialStore, MemoryCredentialStore};
+use driveway_core::gdoc::GOOGLE_DOC_MIME;
+use driveway_core::model::{
     OAuthTokens, ROOT_INODE, SHARED_DRIVES_DIR_NAME, SHARED_WITH_ME_DIR_NAME,
 };
-use drivevfs_gdrive::{
+use driveway_gdrive::{
     build_http_client_for_url, GDriveClient, RetryPolicy, TokenManager,
 };
-use drivevfs_mock_gdrive::MockGDriveServer;
-use drivevfs_store::{Store, UploadOpKind};
-use drivevfs_vfs::DriveFs;
+use driveway_mock_gdrive::MockGDriveServer;
+use driveway_store::{Store, UploadOpKind};
+use driveway_vfs::DriveFs;
 use fuse3::raw::{Filesystem, Request};
 use futures_util::StreamExt;
 use tokio::sync::Notify;

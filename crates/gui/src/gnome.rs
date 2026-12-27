@@ -6,19 +6,19 @@ use std::sync::Arc;
 
 use adw::prelude::*;
 use chrono::Utc;
-use drivevfs_core::config::{
+use driveway_core::config::{
     AccountConfig, Config, DEFAULT_API_BASE_URL, DEFAULT_OAUTH_BASE_URL,
 };
-use drivevfs_core::credentials::{CredentialStore, FileCredentialStore};
-use drivevfs_core::model::{
+use driveway_core::credentials::{CredentialStore, FileCredentialStore};
+use driveway_core::model::{
     ConflictResolution, LocalState, NodeKind, PendingDeletionAction, TransferDirection,
     TransferState,
 };
-use drivevfs_gdrive::{
+use driveway_gdrive::{
     build_http_client_for_url, run_pkce_loopback_login_with_options, KeyringCredentialStore,
     DEFAULT_OAUTH_TIMEOUT,
 };
-use drivevfs_ipc::{IpcClient, IpcEvent, NodeSummary};
+use driveway_ipc::{IpcClient, IpcEvent, NodeSummary};
 use gtk::gdk;
 use gtk::glib;
 use gtk4 as gtk;
@@ -28,7 +28,7 @@ use crate::format::{format_bytes, format_relative_time, path_breadcrumbs};
 use crate::state::{FileFilter, GuiPrefs, GuiState, Message, Tab, ThemePreference};
 use crate::tray::TrayCommand;
 
-const APP_ID: &str = "dev.drivevfs.Gui";
+const APP_ID: &str = "dev.driveway.Gui";
 
 const CUSTOM_CSS: &str = r#"
 .drive-pill {
@@ -239,7 +239,7 @@ pub fn capture_screenshots(
 
     let rt = Arc::new(tokio::runtime::Runtime::new()?);
     let app = adw::Application::builder()
-        .application_id("dev.drivevfs.Gui.Screenshot")
+        .application_id("dev.driveway.Gui.Screenshot")
         .build();
     let capture_error: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
     let pending_specs: Rc<RefCell<Option<Vec<ScreenshotSpec>>>> =
@@ -360,7 +360,7 @@ fn build_ui(
 
     // --- Sidebar ---
     let sidebar_header = adw::HeaderBar::builder()
-        .title_widget(&adw::WindowTitle::new("drivevfs", "Google Drive"))
+        .title_widget(&adw::WindowTitle::new("driveway", "Google Drive"))
         .build();
 
     let account_model = gtk::StringList::new(&[]);
@@ -450,7 +450,7 @@ fn build_ui(
     sidebar_toolbar.set_content(Some(&sidebar_body));
 
     let sidebar_page = adw::NavigationPage::builder()
-        .title("drivevfs")
+        .title("driveway")
         .child(&sidebar_toolbar)
         .build();
 
@@ -571,8 +571,8 @@ fn build_ui(
         .build();
     let files_status = adw::StatusPage::builder()
         .icon_name("folder-symbolic")
-        .title("Connecting to drivevfsd…")
-        .description("Start drivevfsd to browse and pin files on demand.")
+        .title("Connecting to drivewayd…")
+        .description("Start drivewayd to browse and pin files on demand.")
         .build();
     let files_inner_stack = gtk::Stack::new();
     files_inner_stack.add_named(&files_status, Some("empty"));
@@ -886,7 +886,7 @@ fn build_ui(
 
     let window = adw::ApplicationWindow::builder()
         .application(app)
-        .title("drivevfs")
+        .title("driveway")
         .default_width(1080)
         .default_height(700)
         .content(&toast_overlay)
@@ -2082,7 +2082,7 @@ fn render_activity_view(st: &GuiState, w: &Widgets) {
         w.activity_status.set_description(Some(if st.connected {
             "No active uploads or downloads."
         } else {
-            "Reconnect to drivevfsd to monitor live transfers."
+            "Reconnect to drivewayd to monitor live transfers."
         }));
         w.activity_inner_stack.set_visible_child_name("empty");
         return;

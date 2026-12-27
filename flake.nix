@@ -1,5 +1,5 @@
 {
-  description = "drivevfs — Linux on-demand Google Drive FUSE client (pre-built CI binaries + source build)";
+  description = "driveway — Linux on-demand Google Drive FUSE client (pre-built CI binaries + source build)";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -30,13 +30,13 @@
         dbus
       ];
 
-      mkDrivevfsBin = pkgs: system:
+      mkDrivewayBin = pkgs: system:
         let
           asset = release.assets.${system};
           runtimeLibs = mkRuntimeLibs pkgs;
         in
         pkgs.stdenv.mkDerivation {
-          pname = "drivevfs-bin";
+          pname = "driveway-bin";
           version = release.version;
 
           src = pkgs.fetchurl {
@@ -57,34 +57,34 @@
           installPhase = ''
             runHook preInstall
 
-            install -Dm755 bin/drivevfsd "$out/bin/drivevfsd"
-            install -Dm755 bin/drivevfs "$out/bin/drivevfs"
-            install -Dm755 bin/drivevfs-gui "$out/bin/drivevfs-gui"
+            install -Dm755 bin/drivewayd "$out/bin/drivewayd"
+            install -Dm755 bin/driveway "$out/bin/driveway"
+            install -Dm755 bin/driveway-gui "$out/bin/driveway-gui"
 
-            install -Dm644 share/applications/dev.drivevfs.Gui.desktop \
-              "$out/share/applications/dev.drivevfs.Gui.desktop"
-            install -Dm644 share/icons/hicolor/scalable/apps/dev.drivevfs.Gui.svg \
-              "$out/share/icons/hicolor/scalable/apps/dev.drivevfs.Gui.svg"
-            install -Dm644 lib/systemd/user/drivevfsd.service \
-              "$out/lib/systemd/user/drivevfsd.service"
+            install -Dm644 share/applications/dev.driveway.Gui.desktop \
+              "$out/share/applications/dev.driveway.Gui.desktop"
+            install -Dm644 share/icons/hicolor/scalable/apps/dev.driveway.Gui.svg \
+              "$out/share/icons/hicolor/scalable/apps/dev.driveway.Gui.svg"
+            install -Dm644 lib/systemd/user/drivewayd.service \
+              "$out/lib/systemd/user/drivewayd.service"
 
-            substituteInPlace "$out/share/applications/dev.drivevfs.Gui.desktop" \
-              --replace-fail "Exec=drivevfs-gui" "Exec=$out/bin/drivevfs-gui"
-            substituteInPlace "$out/lib/systemd/user/drivevfsd.service" \
-              --replace-fail "ExecStart=/usr/bin/drivevfsd" "ExecStart=$out/bin/drivevfsd"
+            substituteInPlace "$out/share/applications/dev.driveway.Gui.desktop" \
+              --replace-fail "Exec=driveway-gui" "Exec=$out/bin/driveway-gui"
+            substituteInPlace "$out/lib/systemd/user/drivewayd.service" \
+              --replace-fail "ExecStart=/usr/bin/drivewayd" "ExecStart=$out/bin/drivewayd"
 
             runHook postInstall
           '';
 
-          # Keep --suffix PATH on drivevfsd so NixOS /run/wrappers/bin/fusermount3 (setuid)
+          # Keep --suffix PATH on drivewayd so NixOS /run/wrappers/bin/fusermount3 (setuid)
           # takes precedence over the non-setuid store binary.
           postFixup = ''
-            wrapProgram "$out/bin/drivevfs-gui" \
+            wrapProgram "$out/bin/driveway-gui" \
               "''${gappsWrapperArgs[@]}" \
               --suffix PATH : "${pkgs.lib.makeBinPath [ pkgs.xdg-utils ]}"
-            wrapProgram "$out/bin/drivevfsd" \
+            wrapProgram "$out/bin/drivewayd" \
               --suffix PATH : "${pkgs.lib.makeBinPath [ pkgs.fuse3 ]}"
-            wrapProgram "$out/bin/drivevfs" \
+            wrapProgram "$out/bin/driveway" \
               --suffix PATH : "${pkgs.lib.makeBinPath [ pkgs.xdg-utils ]}"
           '';
 
@@ -93,16 +93,16 @@
             homepage = "https://github.com/${release.repo}";
             license = licenses.asl20;
             platforms = supportedSystems;
-            mainProgram = "drivevfs-gui";
+            mainProgram = "driveway-gui";
           };
         };
 
-      mkDrivevfsSrc = pkgs:
+      mkDrivewaySrc = pkgs:
         let
           runtimeLibs = mkRuntimeLibs pkgs;
         in
         pkgs.rustPlatform.buildRustPackage {
-          pname = "drivevfs";
+          pname = "driveway";
           version = release.version;
           src = ./.;
 
@@ -121,28 +121,28 @@
           dontWrapGApps = true;
 
           postInstall = ''
-            install -Dm644 packaging/desktop/dev.drivevfs.Gui.desktop \
-              "$out/share/applications/dev.drivevfs.Gui.desktop"
-            install -Dm644 packaging/icons/dev.drivevfs.Gui.svg \
-              "$out/share/icons/hicolor/scalable/apps/dev.drivevfs.Gui.svg"
-            install -Dm644 packaging/systemd/drivevfsd.service \
-              "$out/lib/systemd/user/drivevfsd.service"
+            install -Dm644 packaging/desktop/dev.driveway.Gui.desktop \
+              "$out/share/applications/dev.driveway.Gui.desktop"
+            install -Dm644 packaging/icons/dev.driveway.Gui.svg \
+              "$out/share/icons/hicolor/scalable/apps/dev.driveway.Gui.svg"
+            install -Dm644 packaging/systemd/drivewayd.service \
+              "$out/lib/systemd/user/drivewayd.service"
 
-            substituteInPlace "$out/share/applications/dev.drivevfs.Gui.desktop" \
-              --replace-fail "Exec=drivevfs-gui" "Exec=$out/bin/drivevfs-gui"
-            substituteInPlace "$out/lib/systemd/user/drivevfsd.service" \
-              --replace-fail "ExecStart=/usr/bin/drivevfsd" "ExecStart=$out/bin/drivevfsd"
+            substituteInPlace "$out/share/applications/dev.driveway.Gui.desktop" \
+              --replace-fail "Exec=driveway-gui" "Exec=$out/bin/driveway-gui"
+            substituteInPlace "$out/lib/systemd/user/drivewayd.service" \
+              --replace-fail "ExecStart=/usr/bin/drivewayd" "ExecStart=$out/bin/drivewayd"
           '';
 
-          # Keep --suffix PATH on drivevfsd so NixOS /run/wrappers/bin/fusermount3 (setuid)
+          # Keep --suffix PATH on drivewayd so NixOS /run/wrappers/bin/fusermount3 (setuid)
           # takes precedence over the non-setuid store binary.
           postFixup = ''
-            wrapProgram "$out/bin/drivevfs-gui" \
+            wrapProgram "$out/bin/driveway-gui" \
               "''${gappsWrapperArgs[@]}" \
               --suffix PATH : "${pkgs.lib.makeBinPath [ pkgs.xdg-utils ]}"
-            wrapProgram "$out/bin/drivevfsd" \
+            wrapProgram "$out/bin/drivewayd" \
               --suffix PATH : "${pkgs.lib.makeBinPath [ pkgs.fuse3 ]}"
-            wrapProgram "$out/bin/drivevfs" \
+            wrapProgram "$out/bin/driveway" \
               --suffix PATH : "${pkgs.lib.makeBinPath [ pkgs.xdg-utils ]}"
           '';
 
@@ -151,7 +151,7 @@
             homepage = "https://github.com/${release.repo}";
             license = licenses.asl20;
             platforms = supportedSystems;
-            mainProgram = "drivevfs-gui";
+            mainProgram = "driveway-gui";
           };
         };
     in
@@ -159,12 +159,12 @@
       packages = forAllSystems (system:
         let
           pkgs = nixpkgs.legacyPackages.${system};
-          drivevfs-bin = mkDrivevfsBin pkgs system;
-          drivevfs-src = mkDrivevfsSrc pkgs;
+          driveway-bin = mkDrivewayBin pkgs system;
+          driveway-src = mkDrivewaySrc pkgs;
         in
         {
-          default = drivevfs-bin;
-          inherit drivevfs-bin drivevfs-src;
+          default = driveway-bin;
+          inherit driveway-bin driveway-src;
         });
 
       apps = forAllSystems (system:
@@ -174,19 +174,19 @@
         {
           default = {
             type = "app";
-            program = "${pkg}/bin/drivevfs-gui";
+            program = "${pkg}/bin/driveway-gui";
           };
-          drivevfs = {
+          driveway = {
             type = "app";
-            program = "${pkg}/bin/drivevfs";
+            program = "${pkg}/bin/driveway";
           };
-          drivevfsd = {
+          drivewayd = {
             type = "app";
-            program = "${pkg}/bin/drivevfsd";
+            program = "${pkg}/bin/drivewayd";
           };
-          drivevfs-gui = {
+          driveway-gui = {
             type = "app";
-            program = "${pkg}/bin/drivevfs-gui";
+            program = "${pkg}/bin/driveway-gui";
           };
         });
 
@@ -225,49 +225,49 @@
 
       homeManagerModules.default = { config, lib, pkgs, ... }:
         let
-          cfg = config.services.drivevfs;
+          cfg = config.services.driveway;
         in
         {
-          options.services.drivevfs = {
-            enable = lib.mkEnableOption "drivevfs Google Drive FUSE daemon";
+          options.services.driveway = {
+            enable = lib.mkEnableOption "driveway Google Drive FUSE daemon";
 
             package = lib.mkOption {
               type = lib.types.package;
               default = self.packages.${pkgs.system}.default;
-              description = "drivevfs package to install (use drivevfs-src to build locally).";
+              description = "driveway package to install (use driveway-src to build locally).";
             };
 
             enableTray = lib.mkOption {
               type = lib.types.bool;
               default = false;
-              description = "Auto-start drivevfs-gui with graphical-session.target.";
+              description = "Auto-start driveway-gui with graphical-session.target.";
             };
 
             trayOnly = lib.mkOption {
               type = lib.types.bool;
               default = true;
-              description = "Start drivevfs-gui with --tray-only when enableTray is true.";
+              description = "Start driveway-gui with --tray-only when enableTray is true.";
             };
 
             extraArgs = lib.mkOption {
               type = lib.types.listOf lib.types.str;
               default = [ ];
-              description = "Extra arguments passed to drivevfsd.";
+              description = "Extra arguments passed to drivewayd.";
             };
           };
 
           config = lib.mkIf cfg.enable {
             home.packages = [ cfg.package ];
 
-            systemd.user.services.drivevfsd = {
+            systemd.user.services.drivewayd = {
               Unit = {
-                Description = "drivevfs — On-demand Google Drive FUSE daemon";
+                Description = "driveway — On-demand Google Drive FUSE daemon";
                 After = [ "network-online.target" ];
                 Wants = [ "network-online.target" ];
               };
               Service = {
                 Type = "simple";
-                ExecStart = "${cfg.package}/bin/drivevfsd${lib.optionalString (cfg.extraArgs != [ ]) " ${lib.escapeShellArgs cfg.extraArgs}"}";
+                ExecStart = "${cfg.package}/bin/drivewayd${lib.optionalString (cfg.extraArgs != [ ]) " ${lib.escapeShellArgs cfg.extraArgs}"}";
                 Restart = "on-failure";
                 RestartSec = 5;
                 # Preserve /run/wrappers/bin so NixOS uses the setuid fusermount3 wrapper.
@@ -281,15 +281,15 @@
               };
             };
 
-            systemd.user.services.drivevfs-gui = lib.mkIf cfg.enableTray {
+            systemd.user.services.driveway-gui = lib.mkIf cfg.enableTray {
               Unit = {
-                Description = "drivevfs — Desktop UI & StatusNotifierItem tray";
-                After = [ "graphical-session.target" "drivevfsd.service" ];
+                Description = "driveway — Desktop UI & StatusNotifierItem tray";
+                After = [ "graphical-session.target" "drivewayd.service" ];
                 PartOf = [ "graphical-session.target" ];
               };
               Service = {
                 Type = "simple";
-                ExecStart = "${cfg.package}/bin/drivevfs-gui${lib.optionalString cfg.trayOnly " --tray-only"}";
+                ExecStart = "${cfg.package}/bin/driveway-gui${lib.optionalString cfg.trayOnly " --tray-only"}";
                 Restart = "on-failure";
                 RestartSec = 5;
               };

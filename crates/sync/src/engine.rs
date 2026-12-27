@@ -11,15 +11,15 @@ use tokio::sync::{Notify, Semaphore};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
-use drivevfs_cache::BlockCache;
-use drivevfs_core::error::{CoreError, CoreResult};
-use drivevfs_core::model::{
+use driveway_cache::BlockCache;
+use driveway_core::error::{CoreError, CoreResult};
+use driveway_core::model::{
     CacheInvalidation, ChangeEvent, ConflictResolution, ConflictStatus, LocalState, NodeKind,
     PendingDeletionAction, PendingDeletionStatus, RemoteNode, ResumableUploadInit,
     TransferDirection, TransferState, TransferStatus, UploadChunkResult, UploadSession, ROOT_INODE,
 };
-use drivevfs_gdrive::GDriveClient;
-use drivevfs_store::{ConflictCandidate, Store, UploadJob, UploadOpKind};
+use driveway_gdrive::GDriveClient;
+use driveway_store::{ConflictCandidate, Store, UploadJob, UploadOpKind};
 
 use crate::tracker::TransferTracker;
 

@@ -4,7 +4,7 @@ use std::sync::Mutex;
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 
-use drivevfs_core::model::{
+use driveway_core::model::{
     ConflictRecord, ConflictStatus, PendingDeletionRecord, TransferStatus,
 };
 

@@ -3,9 +3,9 @@ use std::time::Duration;
 use fuse3::raw::reply::FileAttr;
 use fuse3::{FileType, Timestamp};
 
-use drivevfs_core::gdoc::render_gdoc_desktop_stub;
-use drivevfs_core::model::NodeKind;
-use drivevfs_store::NodeRow;
+use driveway_core::gdoc::render_gdoc_desktop_stub;
+use driveway_core::model::NodeKind;
+use driveway_store::NodeRow;
 
 pub const DEFAULT_TTL: Duration = Duration::from_secs(1);
 

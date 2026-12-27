@@ -1,5 +1,5 @@
 [package]
-name = "drivevfs-vfs"
+name = "driveway-vfs"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -7,9 +7,9 @@ license.workspace = true
 [dependencies]
 bytes.workspace = true
 chrono.workspace = true
-drivevfs-cache.workspace = true
-drivevfs-core.workspace = true
-drivevfs-store.workspace = true
+driveway-cache.workspace = true
+driveway-core.workspace = true
+driveway-store.workspace = true
 fuse3.workspace = true
 futures-util.workspace = true
 libc.workspace = true
@@ -18,8 +18,8 @@ tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-drivevfs-mock-gdrive.workspace = true
-drivevfs-gdrive.workspace = true
+driveway-mock-gdrive.workspace = true
+driveway-gdrive.workspace = true
 tempfile.workspace = true
 
 [lints]

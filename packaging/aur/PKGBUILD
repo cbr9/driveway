@@ -1,5 +1,5 @@
-# Maintainer: drivevfs contributors <dev@drivevfs.local>
-pkgname=drivevfs
+# Maintainer: driveway contributors <dev@driveway.local>
+pkgname=driveway
 pkgver=0.1.0
 pkgrel=1
 pkgdesc="On-demand Google Drive FUSE client for Linux written in Rust"
@@ -23,11 +23,11 @@ check() {
 
 package() {
   cd "$pkgname-$pkgver"
-  install -Dm755 target/release/drivevfsd "$pkgdir/usr/bin/drivevfsd"
-  install -Dm755 target/release/drivevfs "$pkgdir/usr/bin/drivevfs"
-  install -Dm755 target/release/drivevfs-gui "$pkgdir/usr/bin/drivevfs-gui"
-  install -Dm644 packaging/systemd/drivevfsd.service "$pkgdir/usr/lib/systemd/user/drivevfsd.service"
-  install -Dm644 packaging/desktop/dev.drivevfs.Gui.desktop "$pkgdir/usr/share/applications/dev.drivevfs.Gui.desktop"
-  install -Dm644 packaging/icons/dev.drivevfs.Gui.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/dev.drivevfs.Gui.svg"
+  install -Dm755 target/release/drivewayd "$pkgdir/usr/bin/drivewayd"
+  install -Dm755 target/release/driveway "$pkgdir/usr/bin/driveway"
+  install -Dm755 target/release/driveway-gui "$pkgdir/usr/bin/driveway-gui"
+  install -Dm644 packaging/systemd/drivewayd.service "$pkgdir/usr/lib/systemd/user/drivewayd.service"
+  install -Dm644 packaging/desktop/dev.driveway.Gui.desktop "$pkgdir/usr/share/applications/dev.driveway.Gui.desktop"
+  install -Dm644 packaging/icons/dev.driveway.Gui.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/dev.driveway.Gui.svg"
   install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
 }

@@ -16,11 +16,11 @@ use futures_util::stream::{self, Stream};
 use serde_json::json;
 use tokio::sync::{Mutex, Notify};
 
-use drivevfs_cache::BlockCache;
-use drivevfs_core::error::CoreError;
-use drivevfs_core::gdoc::render_gdoc_desktop_stub;
-use drivevfs_core::model::{CacheInvalidation, NodeKind, PendingDeletionRecord, ROOT_INODE};
-use drivevfs_store::{NodeRow, Store, UploadOpKind};
+use driveway_cache::BlockCache;
+use driveway_core::error::CoreError;
+use driveway_core::gdoc::render_gdoc_desktop_stub;
+use driveway_core::model::{CacheInvalidation, NodeKind, PendingDeletionRecord, ROOT_INODE};
+use driveway_store::{NodeRow, Store, UploadOpKind};
 
 use crate::attr::{node_to_file_attr, node_to_fuse_file_type, DEFAULT_TTL};
 

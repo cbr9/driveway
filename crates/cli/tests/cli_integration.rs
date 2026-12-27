@@ -2,22 +2,22 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use clap::Parser;
-use drivevfs_cli::{run_cli, Cli};
-use drivevfs_core::config::{AccountConfig, Config};
-use drivevfs_core::credentials::{CredentialStore, MemoryCredentialStore};
-use drivevfs_core::model::OAuthTokens;
-use drivevfs_daemon::DaemonController;
-use drivevfs_ipc::IpcServer;
-use drivevfs_mock_gdrive::MockGDriveServer;
-use drivevfs_gdrive::RetryPolicy;
+use driveway_cli::{run_cli, Cli};
+use driveway_core::config::{AccountConfig, Config};
+use driveway_core::credentials::{CredentialStore, MemoryCredentialStore};
+use driveway_core::model::OAuthTokens;
+use driveway_daemon::DaemonController;
+use driveway_ipc::IpcServer;
+use driveway_mock_gdrive::MockGDriveServer;
+use driveway_gdrive::RetryPolicy;
 use tokio_util::sync::CancellationToken;
 
 #[test]
 fn parses_cli_subcommands() {
-    let cli = Cli::try_parse_from(["drivevfs", "--json", "pin", "/Docs", "-r"]).unwrap();
+    let cli = Cli::try_parse_from(["driveway", "--json", "pin", "/Docs", "-r"]).unwrap();
     assert!(cli.json);
     let cli2 = Cli::try_parse_from([
-        "drivevfs",
+        "driveway",
         "resolve",
         "7",
         "--strategy",
@@ -27,7 +27,7 @@ fn parses_cli_subcommands() {
     assert!(format!("{:?}", cli2.command).contains("KeepBoth"));
 
     let b_add = Cli::try_parse_from([
-        "drivevfs",
+        "driveway",
         "backup",
         "add",
         "/tmp/docs",
@@ -37,8 +37,8 @@ fn parses_cli_subcommands() {
     ])
     .unwrap();
     assert!(format!("{:?}", b_add.command).contains("mirror_deletions: true"));
-    assert!(Cli::try_parse_from(["drivevfs", "backup", "list"]).is_ok());
-    assert!(Cli::try_parse_from(["drivevfs", "backup", "run"]).is_ok());
+    assert!(Cli::try_parse_from(["driveway", "backup", "list"]).is_ok());
+    assert!(Cli::try_parse_from(["driveway", "backup", "run"]).is_ok());
 }
 
 #[tokio::test]
@@ -104,14 +104,14 @@ async fn cli_commands_drive_live_daemon() {
     let sock_s = sock.to_str().unwrap();
 
     let status_out = run_cli(
-        Cli::try_parse_from(["drivevfs", "--config", cfg_s, "--socket", sock_s, "status"]).unwrap(),
+        Cli::try_parse_from(["driveway", "--config", cfg_s, "--socket", sock_s, "status"]).unwrap(),
     )
     .await
     .unwrap();
     assert!(status_out.contains("acc1"));
 
     let ls_out = run_cli(
-        Cli::try_parse_from(["drivevfs", "--config", cfg_s, "--socket", sock_s, "ls", "/"])
+        Cli::try_parse_from(["driveway", "--config", cfg_s, "--socket", sock_s, "ls", "/"])
             .unwrap(),
     )
     .await
@@ -120,7 +120,7 @@ async fn cli_commands_drive_live_daemon() {
 
     let pin_out = run_cli(
         Cli::try_parse_from([
-            "drivevfs", "--config", cfg_s, "--socket", sock_s, "pin", "/hello.txt",
+            "driveway", "--config", cfg_s, "--socket", sock_s, "pin", "/hello.txt",
         ])
         .unwrap(),
     )
@@ -133,7 +133,7 @@ async fn cli_commands_drive_live_daemon() {
     for _ in 0..40 {
         stats_json = run_cli(
             Cli::try_parse_from([
-                "drivevfs", "--config", cfg_s, "--socket", sock_s, "--json", "cache", "stats",
+                "driveway", "--config", cfg_s, "--socket", sock_s, "--json", "cache", "stats",
             ])
             .unwrap(),
         )
@@ -147,12 +147,12 @@ async fn cli_commands_drive_live_daemon() {
     assert!(stats_json.contains("\"pinned_bytes\": 1024"));
 
     run_cli(
-        Cli::try_parse_from(["drivevfs", "--config", cfg_s, "--socket", sock_s, "pause"]).unwrap(),
+        Cli::try_parse_from(["driveway", "--config", cfg_s, "--socket", sock_s, "pause"]).unwrap(),
     )
     .await
     .unwrap();
     let paused_status = run_cli(
-        Cli::try_parse_from(["drivevfs", "--config", cfg_s, "--socket", sock_s, "status"]).unwrap(),
+        Cli::try_parse_from(["driveway", "--config", cfg_s, "--socket", sock_s, "status"]).unwrap(),
     )
     .await
     .unwrap();

@@ -10,9 +10,9 @@ use tokio::sync::{Mutex, Notify, Semaphore};
 use tracing::debug;
 use uuid::Uuid;
 
-use drivevfs_core::error::{CoreError, CoreResult};
-use drivevfs_gdrive::GDriveClient;
-use drivevfs_store::{CacheStats, NodeRow, Store};
+use driveway_core::error::{CoreError, CoreResult};
+use driveway_gdrive::GDriveClient;
+use driveway_store::{CacheStats, NodeRow, Store};
 
 type ChunkKey = (u64, u64, u64); // (inode, generation, chunk_index)
 type InFlightMap = Arc<std::sync::Mutex<HashMap<ChunkKey, Arc<Notify>>>>;
@@ -829,10 +829,10 @@ pub fn compute_file_md5(file: &mut std::fs::File) -> CoreResult<(u64, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use drivevfs_core::credentials::{CredentialStore, MemoryCredentialStore};
-    use drivevfs_core::model::{NodeKind, OAuthTokens, RemoteNode, ROOT_INODE};
-    use drivevfs_gdrive::{build_http_client_for_url, RetryPolicy, TokenManager};
-    use drivevfs_mock_gdrive::{MockGDriveServer, RecordedRequest};
+    use driveway_core::credentials::{CredentialStore, MemoryCredentialStore};
+    use driveway_core::model::{NodeKind, OAuthTokens, RemoteNode, ROOT_INODE};
+    use driveway_gdrive::{build_http_client_for_url, RetryPolicy, TokenManager};
+    use driveway_mock_gdrive::{MockGDriveServer, RecordedRequest};
 
     fn seed_node(store: &Store, root_id: &str, id: &str, name: &str, size: u64) -> u64 {
         let node = RemoteNode {

@@ -1,6 +1,6 @@
 use rusqlite::Connection;
 
-use drivevfs_core::error::{CoreError, CoreResult};
+use driveway_core::error::{CoreError, CoreResult};
 
 pub const SCHEMA_VERSION: i64 = 1;
 

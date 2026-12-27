@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use drivevfs_ipc::{
+use driveway_ipc::{
     AccountStatus, DaemonService, IpcClient, IpcEvent, IpcRequest, IpcResponse, IpcServer,
 };
 use tokio::sync::broadcast;
@@ -87,10 +87,10 @@ async fn unix_socket_roundtrip_and_event_stream() {
 
 #[test]
 fn wire_format_contract_matches_external_clients() {
-    use drivevfs_core::model::{
+    use driveway_core::model::{
         ConflictRecord, ConflictResolution, ConflictStatus, LocalState, NodeKind,
     };
-    use drivevfs_ipc::{NodeSummary, PruneResult};
+    use driveway_ipc::{NodeSummary, PruneResult};
     use serde_json::Value;
 
     let reqs: Vec<(IpcRequest, &str, Vec<&str>)> = vec![
@@ -167,7 +167,7 @@ fn wire_format_contract_matches_external_clients() {
             IpcRequest::ResolveDeletion {
                 account_id: None,
                 deletion_id: 5,
-                action: drivevfs_core::model::PendingDeletionAction::Restore,
+                action: driveway_core::model::PendingDeletionAction::Restore,
             },
             "resolve_deletion",
             vec!["account_id", "deletion_id", "action"],
@@ -304,7 +304,7 @@ fn wire_format_contract_matches_external_clients() {
     assert_eq!(err_val["message"].as_str(), Some("boom"));
 
     let backup_val: Value = serde_json::to_value(IpcResponse::BackupAdded {
-        backup: drivevfs_ipc::BackupFolderStatus {
+        backup: driveway_ipc::BackupFolderStatus {
             id: "docs".into(),
             account_id: "personal".into(),
             local_path: "/home/u/Docs".into(),

@@ -3,7 +3,7 @@ use std::path::Path;
 use fuse3::raw::{MountHandle, Session};
 use fuse3::MountOptions;
 
-use drivevfs_core::error::{CoreError, CoreResult};
+use driveway_core::error::{CoreError, CoreResult};
 
 use crate::fs::DriveFs;
 
@@ -26,14 +26,14 @@ pub async fn mount_unprivileged(
 ) -> CoreResult<MountHandle> {
     cleanup_stale_mount(mount_point);
     std::fs::create_dir_all(mount_point)?;
-    let (uid, gid) = drivevfs_core::sys::current_uid_gid();
+    let (uid, gid) = driveway_core::sys::current_uid_gid();
 
     let mut opts = MountOptions::default();
     opts.uid(uid)
         .gid(gid)
         .read_only(read_only)
         .force_readdir_plus(true)
-        .fs_name("drivevfs");
+        .fs_name("driveway");
 
     Session::new(opts)
         .mount_with_unprivileged(fs, mount_point)
