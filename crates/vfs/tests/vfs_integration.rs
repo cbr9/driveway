@@ -229,3 +229,86 @@ async fn readonly_enforcement_and_writeback_ops() {
         .unwrap();
     fs.rmdir(req, ROOT_INODE, OsStr::new("work")).await.unwrap();
 }
+
+#[tokio::test]
+async fn cloud_only_blocks_statfs_xattrs_and_mime_inference() {
+    use fuse3::raw::reply::ReplyXAttr;
+
+    let (_dir, srv, store, _cache, fs) = setup_vfs().await;
+    let req = Request::default();
+
+    // CloudOnly file reports 0 local blocks for `du` while keeping real `size`.
+    let big = fs
+        .lookup(req, ROOT_INODE, OsStr::new("big.bin"))
+        .await
+        .unwrap();
+    assert_eq!(big.attr.size, 3072);
+    assert_eq!(big.attr.blocks, 0);
+
+    // listxattr and getxattr work with 0 HTTP requests.
+    let list_sz = match fs.listxattr(req, big.attr.ino, 0).await.unwrap() {
+        ReplyXAttr::Size(n) => n,
+        _ => panic!("expected Size"),
+    };
+    assert_eq!(
+        fs.listxattr(req, big.attr.ino, list_sz - 1)
+            .await
+            .unwrap_err(),
+        fuse3::Errno::from(libc::ERANGE)
+    );
+    let list_data = match fs.listxattr(req, big.attr.ino, list_sz).await.unwrap() {
+        ReplyXAttr::Data(d) => d,
+        _ => panic!("expected Data"),
+    };
+    let names = std::str::from_utf8(&list_data).unwrap();
+    assert!(names.contains("user.driveway.state"));
+    assert!(names.contains("user.driveway.web_link"));
+
+    let state = match fs
+        .getxattr(req, big.attr.ino, OsStr::new("user.driveway.state"), 64)
+        .await
+        .unwrap()
+    {
+        ReplyXAttr::Data(d) => d,
+        _ => panic!("expected Data"),
+    };
+    assert_eq!(state.as_ref(), b"cloud_only");
+    assert_eq!(
+        fs.getxattr(req, big.attr.ino, OsStr::new("user.driveway.missing"), 64)
+            .await
+            .unwrap_err(),
+        fuse3::Errno::from(libc::ENODATA)
+    );
+    assert!(srv.recorded_requests().is_empty());
+
+    // Partial read caches 1 KiB chunk -> blocks > 0.
+    let open = fs
+        .open(req, big.attr.ino, libc::O_RDONLY as u32)
+        .await
+        .unwrap();
+    let _ = fs.read(req, big.attr.ino, open.fh, 0, 128).await.unwrap();
+    let attr_after = fs.getattr(req, big.attr.ino, Some(open.fh), 0).await.unwrap();
+    assert_eq!(attr_after.attr.blocks, 2); // 1024 / 512
+
+    // statfs reflects real Google Drive quota and node count.
+    store.set_quota(Some(10 * 4096), 3 * 4096).unwrap();
+    let sf = fs.statfs(req, ROOT_INODE).await.unwrap();
+    assert_eq!(sf.blocks, 10);
+    assert_eq!(sf.bfree, 7);
+    assert_eq!(sf.bavail, 7);
+    assert_eq!(sf.files, store.total_node_count().unwrap());
+
+    // create infers MIME type from filename extension.
+    let img = fs
+        .create(
+            req,
+            ROOT_INODE,
+            OsStr::new("diagram.png"),
+            0o644,
+            libc::O_RDWR as u32,
+        )
+        .await
+        .unwrap();
+    let row = store.get_node(img.attr.ino).unwrap().unwrap();
+    assert_eq!(row.mime_type, "image/png");
+}

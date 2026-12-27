@@ -1615,6 +1615,53 @@ impl Store {
         Ok(conn.last_insert_rowid())
     }
 
+    pub fn cached_bytes_for_inode(&self, inode: u64, generation: u64) -> CoreResult<u64> {
+        let conn = self.lock();
+        let bytes: i64 = conn
+            .query_row(
+                "SELECT COALESCE(SUM(size), 0) FROM cache_chunks WHERE inode = ?1 AND generation = ?2",
+                params![inode as i64, generation as i64],
+                |r| r.get(0),
+            )
+            .map_err(db_err)?;
+        Ok(bytes.max(0) as u64)
+    }
+
+    pub fn total_node_count(&self) -> CoreResult<u64> {
+        let conn = self.lock();
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM nodes WHERE trashed = 0", [], |r| r.get(0))
+            .map_err(db_err)?;
+        Ok(n.max(0) as u64)
+    }
+
+    pub fn search_nodes(&self, query: &str, limit: usize) -> CoreResult<Vec<NodeRow>> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        let escaped = trimmed
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        let pattern = format!("%{escaped}%");
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare(&format!(
+                "{NODE_SELECT} WHERE trashed = 0 AND inode != ?1 AND display_name LIKE ?2 ESCAPE '\\' COLLATE NOCASE
+                 ORDER BY kind = 'folder' DESC, display_name ASC LIMIT ?3"
+            ))
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![ROOT_INODE as i64, pattern, limit as i64], row_to_node)
+            .map_err(db_err)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row.map_err(db_err)?);
+        }
+        Ok(out)
+    }
+
     pub fn peek_due_upload(&self, now: i64) -> CoreResult<Option<UploadJob>> {
         let conn = self.lock();
         conn.query_row(
@@ -1629,6 +1676,31 @@ impl Store {
         )
         .optional()
         .map_err(db_err)
+    }
+
+    pub fn list_due_uploads(&self, now: i64, limit: usize) -> CoreResult<Vec<UploadJob>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let conn = self.lock();
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, inode, op_kind, payload_json, upload_uri, uploaded_bytes,
+                        attempts, next_retry_at, last_error, created_at
+                 FROM upload_queue
+                 WHERE next_retry_at <= ?1
+                 ORDER BY id ASC
+                 LIMIT ?2",
+            )
+            .map_err(db_err)?;
+        let rows = stmt
+            .query_map(params![now, limit as i64], row_to_upload_job)
+            .map_err(db_err)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r.map_err(db_err)?);
+        }
+        Ok(out)
     }
 
     pub fn list_pending_uploads(&self) -> CoreResult<Vec<UploadJob>> {
@@ -2427,5 +2499,32 @@ mod tests {
         s.upsert_backup_file(&updated).unwrap();
         s.delete_backup_files_for_backup("docs").unwrap();
         assert_eq!(s.count_backup_files("docs").unwrap(), 0);
+    }
+
+    #[test]
+    fn cached_bytes_and_search_nodes() {
+        let s = test_store();
+        s.upsert_remote_nodes(&[
+            make_file("s1", Some("root-1"), "Budget_2026.xlsx", 1, "m1"),
+            make_file("s2", Some("root-1"), "budget%draft.md", 2, "m2"),
+            make_file("s3", Some("root-1"), "notes.txt", 3, "m3"),
+        ])
+        .unwrap();
+        let n1 = s.get_node_by_remote_id("s1").unwrap().unwrap();
+        assert_eq!(s.cached_bytes_for_inode(n1.inode, 1).unwrap(), 0);
+        s.record_chunk(n1.inode, 1, 0, 512, 10).unwrap();
+        s.record_chunk(n1.inode, 1, 1, 256, 10).unwrap();
+        assert_eq!(s.cached_bytes_for_inode(n1.inode, 1).unwrap(), 768);
+        assert!(s.total_node_count().unwrap() >= 4);
+
+        let hits = s.search_nodes("BUDGET", 10).unwrap();
+        assert_eq!(hits.len(), 2);
+        // Escapes % and _ literally.
+        let pct = s.search_nodes("%draft", 10).unwrap();
+        assert_eq!(pct.len(), 1);
+        assert_eq!(pct[0].remote_id, "s2");
+        let under = s.search_nodes("_2026", 10).unwrap();
+        assert_eq!(under.len(), 1);
+        assert_eq!(under[0].remote_id, "s1");
     }
 }

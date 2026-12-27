@@ -1,14 +1,14 @@
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::num::NonZeroU32;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use bytes::Bytes;
 use chrono::Utc;
 use fuse3::raw::reply::{
     DirectoryEntry, DirectoryEntryPlus, ReplyAttr, ReplyCreated, ReplyData, ReplyDirectory,
-    ReplyDirectoryPlus, ReplyEntry, ReplyInit, ReplyOpen, ReplyStatFs, ReplyWrite,
+    ReplyDirectoryPlus, ReplyEntry, ReplyInit, ReplyOpen, ReplyStatFs, ReplyWrite, ReplyXAttr,
 };
 use fuse3::raw::{Filesystem, Request};
 use fuse3::{Errno, FileType, Inode, SetAttr};
@@ -19,7 +19,10 @@ use tokio::sync::{Mutex, Notify};
 use driveway_cache::BlockCache;
 use driveway_core::error::CoreError;
 use driveway_core::gdoc::render_gdoc_desktop_stub;
-use driveway_core::model::{CacheInvalidation, NodeKind, PendingDeletionRecord, ROOT_INODE};
+use driveway_core::mime::{drive_web_url, infer_mime_type};
+use driveway_core::model::{
+    CacheInvalidation, LocalState, NodeKind, PendingDeletionRecord, ROOT_INODE,
+};
 use driveway_store::{NodeRow, Store, UploadOpKind};
 
 use crate::attr::{node_to_file_attr, node_to_fuse_file_type, DEFAULT_TTL};
@@ -47,7 +50,7 @@ pub struct DriveFs {
     handles: Arc<Mutex<HashMap<u64, OpenHandle>>>,
     next_fh: Arc<AtomicU64>,
     kernel_notify: Arc<std::sync::Mutex<Option<fuse3::notify::Notify>>>,
-    confirm_deletions: bool,
+    confirm_deletions: Arc<AtomicBool>,
     on_deletion_pending: Option<DeletionCallback>,
 }
 
@@ -70,14 +73,31 @@ impl DriveFs {
             handles: Arc::new(Mutex::new(HashMap::new())),
             next_fh: Arc::new(AtomicU64::new(1)),
             kernel_notify: Arc::new(std::sync::Mutex::new(None)),
-            confirm_deletions: true,
+            confirm_deletions: Arc::new(AtomicBool::new(true)),
             on_deletion_pending: None,
         }
     }
 
-    pub fn with_confirm_deletions(mut self, confirm: bool) -> Self {
-        self.confirm_deletions = confirm;
+    pub fn with_confirm_deletions(self, confirm: bool) -> Self {
+        self.confirm_deletions.store(confirm, Ordering::Relaxed);
         self
+    }
+
+    pub fn set_confirm_deletions(&self, confirm: bool) {
+        self.confirm_deletions.store(confirm, Ordering::Relaxed);
+    }
+
+    fn file_attr_for(&self, node: &NodeRow) -> fuse3::raw::reply::FileAttr {
+        let cached_bytes = if node.kind == NodeKind::File
+            && matches!(node.local_state, LocalState::Cached | LocalState::Pinned)
+        {
+            self.store
+                .cached_bytes_for_inode(node.inode, node.generation)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        node_to_file_attr(node, cached_bytes, self.uid, self.gid)
     }
 
     pub fn with_deletion_callback(mut self, cb: DeletionCallback) -> Self {
@@ -317,7 +337,7 @@ impl Filesystem for DriveFs {
             .lookup_child(parent, name_str)
             .map_err(Self::map_err)?
             .ok_or_else(|| Errno::from(libc::ENOENT))?;
-        let attr = node_to_file_attr(&child, self.uid, self.gid);
+        let attr = self.file_attr_for(&child);
         Ok(ReplyEntry {
             ttl: DEFAULT_TTL,
             attr,
@@ -335,7 +355,7 @@ impl Filesystem for DriveFs {
         let node = self.get_node_or_enoent(inode)?;
         Ok(ReplyAttr {
             ttl: DEFAULT_TTL,
-            attr: node_to_file_attr(&node, self.uid, self.gid),
+            attr: self.file_attr_for(&node),
         })
     }
 
@@ -427,7 +447,7 @@ impl Filesystem for DriveFs {
         let updated = self.get_node_or_enoent(inode)?;
         Ok(ReplyAttr {
             ttl: DEFAULT_TTL,
-            attr: node_to_file_attr(&updated, self.uid, self.gid),
+            attr: self.file_attr_for(&updated),
         })
     }
 
@@ -497,7 +517,7 @@ impl Filesystem for DriveFs {
             kind: FileType::Directory,
             name: OsString::from("."),
             offset: 1,
-            attr: node_to_file_attr(&node, self.uid, self.gid),
+            attr: self.file_attr_for(&node),
             entry_ttl: DEFAULT_TTL,
             attr_ttl: DEFAULT_TTL,
         });
@@ -507,12 +527,12 @@ impl Filesystem for DriveFs {
             kind: FileType::Directory,
             name: OsString::from(".."),
             offset: 2,
-            attr: node_to_file_attr(&parent_node, self.uid, self.gid),
+            attr: self.file_attr_for(&parent_node),
             entry_ttl: DEFAULT_TTL,
             attr_ttl: DEFAULT_TTL,
         });
         for (idx, child) in children.into_iter().enumerate() {
-            let attr = node_to_file_attr(&child, self.uid, self.gid);
+            let attr = self.file_attr_for(&child);
             all.push(DirectoryEntryPlus {
                 inode: child.inode,
                 generation: child.generation,
@@ -635,7 +655,12 @@ impl Filesystem for DriveFs {
 
         let node = self
             .store
-            .create_local_node(parent, name_str, NodeKind::File, "application/octet-stream")
+            .create_local_node(
+                parent,
+                name_str,
+                NodeKind::File,
+                infer_mime_type(name_str),
+            )
             .map_err(Self::map_err)?;
         self.cache
             .ensure_dirty_staging(node.inode, true)
@@ -657,7 +682,7 @@ impl Filesystem for DriveFs {
         );
         Ok(ReplyCreated {
             ttl: DEFAULT_TTL,
-            attr: node_to_file_attr(&node, self.uid, self.gid),
+            attr: self.file_attr_for(&node),
             generation: node.generation,
             fh,
             flags: 0,
@@ -782,7 +807,7 @@ impl Filesystem for DriveFs {
 
         Ok(ReplyEntry {
             ttl: DEFAULT_TTL,
-            attr: node_to_file_attr(&node, self.uid, self.gid),
+            attr: self.file_attr_for(&node),
             generation: node.generation,
         })
     }
@@ -815,7 +840,7 @@ impl Filesystem for DriveFs {
             .map_err(Self::map_err)?;
         self.cache.remove_dirty_staging(target.inode, target.generation);
         if !target.is_local_only_id() {
-            if self.confirm_deletions {
+            if self.confirm_deletions.load(Ordering::Relaxed) {
                 let del_id = self
                     .store
                     .insert_pending_deletion(
@@ -877,7 +902,7 @@ impl Filesystem for DriveFs {
             .trash_local_node(target.inode)
             .map_err(Self::map_err)?;
         if !target.is_local_only_id() {
-            if self.confirm_deletions {
+            if self.confirm_deletions.load(Ordering::Relaxed) {
                 let del_id = self
                     .store
                     .insert_pending_deletion(
@@ -1113,18 +1138,66 @@ impl Filesystem for DriveFs {
             .and_then(|m| m.quota_limit)
             .unwrap_or(100 * 1024 * 1024 * 1024);
         let used_bytes = meta.as_ref().map(|m| m.quota_usage).unwrap_or(0);
-        let blocks = total_bytes.div_ceil(bsize);
-        let used_blocks = used_bytes.div_ceil(bsize);
-        let free_blocks = blocks.saturating_sub(used_blocks);
+        let blocks = total_bytes / bsize;
+        let free_blocks = total_bytes.saturating_sub(used_bytes) / bsize;
+        let files = self.store.total_node_count().unwrap_or(0);
         Ok(ReplyStatFs {
             blocks,
             bfree: free_blocks,
             bavail: free_blocks,
-            files: 1_000_000,
-            ffree: 999_000,
+            files,
+            ffree: 1_000_000,
             bsize: bsize as u32,
             namelen: 255,
             frsize: bsize as u32,
         })
+    }
+
+    async fn getxattr(
+        &self,
+        _req: Request,
+        inode: Inode,
+        name: &OsStr,
+        size: u32,
+    ) -> fuse3::Result<ReplyXAttr> {
+        let node = self.get_node_or_enoent(inode)?;
+        let value = match name.to_str() {
+            Some("user.driveway.state") => node.local_state.as_str().as_bytes().to_vec(),
+            Some("user.driveway.remote_id") => node.remote_id.into_bytes(),
+            Some("user.driveway.pinned") => {
+                (if node.pinned { "true" } else { "false" }).as_bytes().to_vec()
+            }
+            Some("user.driveway.web_link") => {
+                drive_web_url(node.kind, &node.remote_id, node.web_view_link.as_deref())
+                    .ok_or_else(|| Errno::from(libc::ENODATA))?
+                    .into_bytes()
+            }
+            _ => return Err(Errno::from(libc::ENODATA)),
+        };
+        if size == 0 {
+            return Ok(ReplyXAttr::Size(value.len() as u32));
+        }
+        if (size as usize) < value.len() {
+            return Err(Errno::from(libc::ERANGE));
+        }
+        Ok(ReplyXAttr::Data(Bytes::from(value)))
+    }
+
+    async fn listxattr(&self, _req: Request, inode: Inode, size: u32) -> fuse3::Result<ReplyXAttr> {
+        let node = self.get_node_or_enoent(inode)?;
+        let mut names = Vec::new();
+        names.extend_from_slice(b"user.driveway.state\0");
+        names.extend_from_slice(b"user.driveway.remote_id\0");
+        names.extend_from_slice(b"user.driveway.pinned\0");
+        if drive_web_url(node.kind, &node.remote_id, node.web_view_link.as_deref()).is_some() {
+            names.extend_from_slice(b"user.driveway.web_link\0");
+        }
+        if size == 0 {
+            return Ok(ReplyXAttr::Size(names.len() as u32));
+        }
+        if (size as usize) < names.len() {
+            return Err(Errno::from(libc::ERANGE));
+        }
+        Ok(ReplyXAttr::Data(Bytes::from(names)))
     }
 }
