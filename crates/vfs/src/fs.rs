@@ -23,7 +23,6 @@ use drivevfs_core::model::{NodeKind, ROOT_INODE};
 use drivevfs_store::{NodeRow, Store, UploadOpKind};
 
 use crate::attr::{node_to_file_attr, node_to_fuse_file_type, DEFAULT_TTL};
-use crate::util::relative_path;
 
 #[derive(Debug, Clone)]
 struct OpenHandle {
@@ -226,6 +225,27 @@ impl DriveFs {
         }
         let skip = offset.max(0) as usize;
         Ok(all.into_iter().skip(skip).collect())
+    }
+}
+
+fn relative_path(from_dir: &str, to_path: &str) -> String {
+    let from_parts: Vec<&str> = from_dir.split('/').filter(|s| !s.is_empty()).collect();
+    let to_parts: Vec<&str> = to_path.split('/').filter(|s| !s.is_empty()).collect();
+    let mut common = 0usize;
+    while common < from_parts.len()
+        && common < to_parts.len()
+        && from_parts[common] == to_parts[common]
+    {
+        common += 1;
+    }
+    let mut out = vec![".."; from_parts.len() - common];
+    for part in &to_parts[common..] {
+        out.push(part);
+    }
+    if out.is_empty() {
+        ".".to_string()
+    } else {
+        out.join("/")
     }
 }
 

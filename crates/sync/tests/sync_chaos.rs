@@ -1,3 +1,4 @@
+use std::ffi::OsStr;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -12,14 +13,9 @@ use drivevfs_provider_gdrive::{
 };
 use drivevfs_store::Store;
 use drivevfs_sync::{SyncEngine, TransferTracker};
-use drivevfs_vfs::DriveNfs;
-use nfsserve::nfs::{filename3, sattr3, set_size3};
-use nfsserve::vfs::NFSFileSystem;
+use drivevfs_vfs::DriveFs;
+use fuse3::raw::{Filesystem, Request};
 use tokio::sync::Notify;
-
-fn fname(s: &str) -> filename3 {
-    filename3::from(s.as_bytes())
-}
 
 struct Harness {
     _dir: tempfile::TempDir,
@@ -27,7 +23,7 @@ struct Harness {
     store: Store,
     cache: Arc<BlockCache>,
     engine: Arc<SyncEngine>,
-    fs: DriveNfs,
+    fs: DriveFs,
 }
 
 async fn setup_harness(chunk_size: u64) -> Harness {
@@ -89,7 +85,7 @@ async fn setup_harness(chunk_size: u64) -> Harness {
         tracker,
     ));
     engine.set_retry_base_secs(0);
-    let fs = DriveNfs::new(store.clone(), cache.clone(), sync_notify, false, 1000, 1000);
+    let fs = DriveFs::new(store.clone(), cache.clone(), sync_notify, false, 1000, 1000);
     Harness {
         _dir: dir,
         srv,
@@ -124,14 +120,33 @@ async fn full_sync_and_incremental_changes() {
 async fn local_folder_and_nested_file_respect_parent_ordering() {
     let h = setup_harness(1024).await;
     h.engine.full_sync().await.unwrap();
+    let req = Request::default();
 
-    let (dir_id, _) = h.fs.mkdir(ROOT_INODE, &fname("Projects")).await.unwrap();
-    let (file_id, _) = h
+    let dir_entry = h
         .fs
-        .create(dir_id, &fname("todo.txt"), sattr3::default())
+        .mkdir(req, ROOT_INODE, OsStr::new("Projects"), 0o755, 0)
         .await
         .unwrap();
-    h.fs.write(file_id, 0, b"ship it").await.unwrap();
+    let file_entry = h
+        .fs
+        .create(
+            req,
+            dir_entry.attr.ino,
+            OsStr::new("todo.txt"),
+            0o644,
+            libc::O_RDWR as u32,
+        )
+        .await
+        .unwrap();
+    h.fs.write(req, file_entry.attr.ino, file_entry.fh, 0, b"ship it", 0, 0)
+        .await
+        .unwrap();
+    h.fs.flush(req, file_entry.attr.ino, file_entry.fh, 0)
+        .await
+        .unwrap();
+    h.fs.release(req, file_entry.attr.ino, file_entry.fh, 0, 0, true)
+        .await
+        .unwrap();
 
     let drained = h.engine.drain_uploads().await.unwrap();
     assert_eq!(drained, 2);
@@ -146,14 +161,23 @@ async fn local_folder_and_nested_file_respect_parent_ordering() {
 async fn mid_upload_drop_persists_uri_and_resumes_from_offset() {
     let h = setup_harness(4).await;
     h.engine.full_sync().await.unwrap();
+    let req = Request::default();
 
     let data = b"AAAABBBBCCCC"; // 3 chunks of 4 bytes
-    let (file_id, _) = h
+    let created = h
         .fs
-        .create(ROOT_INODE, &fname("chunked.bin"), sattr3::default())
+        .create(req, ROOT_INODE, OsStr::new("chunked.bin"), 0o644, libc::O_RDWR as u32)
         .await
         .unwrap();
-    h.fs.write(file_id, 0, data).await.unwrap();
+    h.fs.write(req, created.attr.ino, created.fh, 0, data, 0, 0)
+        .await
+        .unwrap();
+    h.fs.flush(req, created.attr.ino, created.fh, 0)
+        .await
+        .unwrap();
+    h.fs.release(req, created.attr.ino, created.fh, 0, 0, true)
+        .await
+        .unwrap();
 
     // First attempt uploads chunk 0, then gets 503 on chunk 1.
     h.srv.inject_upload_drop_after_chunks(1);
@@ -193,19 +217,28 @@ async fn handles_rate_limits_and_offline_resilience() {
     h.srv.inject_status_on_next("/drive/v3/changes", 429, Some(0), 2);
     h.engine.poll_once().await.unwrap();
 
+    let req = Request::default();
     h.srv.set_offline(true);
-    let (file_id, _) = h
+    let created = h
         .fs
-        .create(ROOT_INODE, &fname("offline.txt"), sattr3::default())
+        .create(req, ROOT_INODE, OsStr::new("offline.txt"), 0o644, libc::O_RDWR as u32)
         .await
         .unwrap();
-    h.fs.write(file_id, 0, b"written offline").await.unwrap();
+    h.fs.write(req, created.attr.ino, created.fh, 0, b"written offline", 0, 0)
+        .await
+        .unwrap();
+    h.fs.flush(req, created.attr.ino, created.fh, 0)
+        .await
+        .unwrap();
+    h.fs.release(req, created.attr.ino, created.fh, 0, 0, true)
+        .await
+        .unwrap();
 
     assert!(h.engine.process_one_upload().await.is_err());
     assert!(!h.engine.tracker().state().online);
     // Local reads remain intact while offline.
-    let (local_read, _) = h.fs.read(file_id, 0, 64).await.unwrap();
-    assert_eq!(local_read, b"written offline");
+    let local_read = h.fs.read(req, created.attr.ino, 0, 0, 64).await.unwrap();
+    assert_eq!(local_read.data.as_ref(), b"written offline");
 
     h.srv.set_offline(false);
     assert_eq!(h.engine.drain_uploads().await.unwrap(), 1);
@@ -221,17 +254,24 @@ async fn create_conflict_case(h: &Harness) -> (u64, i64) {
     let root = h.srv.root_id();
     h.srv.seed_file("c1", &root, "doc.txt", b"original".to_vec(), true);
     h.engine.full_sync().await.unwrap();
-    let ino = h.fs.lookup(ROOT_INODE, &fname("doc.txt")).await.unwrap();
-    h.fs.setattr(
-        ino,
-        sattr3 {
-            size: set_size3::size(0),
-            ..Default::default()
-        },
-    )
-    .await
-    .unwrap();
-    h.fs.write(ino, 0, b"local-edit").await.unwrap();
+    let req = Request::default();
+    let entry = h
+        .fs
+        .lookup(req, ROOT_INODE, OsStr::new("doc.txt"))
+        .await
+        .unwrap();
+    let open = h
+        .fs
+        .open(req, entry.attr.ino, (libc::O_RDWR | libc::O_TRUNC) as u32)
+        .await
+        .unwrap();
+    h.fs.write(req, entry.attr.ino, open.fh, 0, b"local-edit", 0, 0)
+        .await
+        .unwrap();
+    h.fs.flush(req, entry.attr.ino, open.fh, 0).await.unwrap();
+    h.fs.release(req, entry.attr.ino, open.fh, 0, 0, true)
+        .await
+        .unwrap();
 
     // Concurrent remote edit!
     h.srv.mutate_remote_file("c1", b"remote-edit".to_vec());
@@ -241,7 +281,7 @@ async fn create_conflict_case(h: &Harness) -> (u64, i64) {
 
     let conflicts = h.store.list_open_conflicts().unwrap();
     assert_eq!(conflicts.len(), 1);
-    (ino, conflicts[0].id)
+    (entry.attr.ino, conflicts[0].id)
 }
 
 #[tokio::test]
@@ -265,8 +305,9 @@ async fn conflict_resolution_keep_remote() {
         .resolve_conflict(cid, ConflictResolution::KeepRemote)
         .await
         .unwrap();
-    let (data, _) = h.fs.read(ino, 0, 64).await.unwrap();
-    assert_eq!(data, b"remote-edit");
+    let req = Request::default();
+    let data = h.fs.read(req, ino, 0, 0, 64).await.unwrap();
+    assert_eq!(data.data.as_ref(), b"remote-edit");
     assert_eq!(h.srv.get_file_bytes("c1").unwrap(), b"remote-edit");
     assert!(h.store.list_open_conflicts().unwrap().is_empty());
 }
@@ -290,8 +331,9 @@ async fn conflict_resolution_keep_both() {
         .expect("expected conflict copy on server");
     assert_eq!(copy.content, b"local-edit");
 
-    let (orig, _) = h.fs.read(ino, 0, 64).await.unwrap();
-    assert_eq!(orig, b"remote-edit");
+    let req = Request::default();
+    let orig = h.fs.read(req, ino, 0, 0, 64).await.unwrap();
+    assert_eq!(orig.data.as_ref(), b"remote-edit");
 }
 
 #[tokio::test]
