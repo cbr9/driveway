@@ -26,8 +26,7 @@ pub async fn mount_unprivileged(
 ) -> CoreResult<MountHandle> {
     cleanup_stale_mount(mount_point);
     std::fs::create_dir_all(mount_point)?;
-    let uid = unsafe { libc::getuid() };
-    let gid = unsafe { libc::getgid() };
+    let (uid, gid) = drivevfs_core::sys::current_uid_gid();
 
     let mut opts = MountOptions::default();
     opts.uid(uid)

@@ -21,3 +21,6 @@ tracing.workspace = true
 drivevfs-mock-gdrive.workspace = true
 drivevfs-gdrive.workspace = true
 tempfile.workspace = true
+
+[lints]
+workspace = true

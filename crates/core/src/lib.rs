@@ -4,5 +4,6 @@ pub mod disambiguate;
 pub mod error;
 pub mod gdoc;
 pub mod model;
+pub mod sys;
 
 pub use error::{CoreError, CoreResult};

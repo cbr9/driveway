@@ -24,3 +24,6 @@ url.workspace = true
 [dev-dependencies]
 drivevfs-mock-gdrive.workspace = true
 md5.workspace = true
+
+[lints]
+workspace = true

@@ -83,8 +83,7 @@ impl DaemonController {
         let (events, _) = broadcast::channel(512);
         let mut accounts = HashMap::new();
         let mut ordered_ids = Vec::new();
-        let uid = unsafe { libc::getuid() };
-        let gid = unsafe { libc::getgid() };
+        let (uid, gid) = drivevfs_core::sys::current_uid_gid();
 
         for acc in &cfg.accounts {
             let creds = make_creds(cfg, acc, &override_creds);

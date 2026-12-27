@@ -20,7 +20,6 @@ drivevfs-store.workspace = true
 drivevfs-sync.workspace = true
 drivevfs-vfs.workspace = true
 fuse3.workspace = true
-libc.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
@@ -29,4 +28,8 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 drivevfs-mock-gdrive.workspace = true
+libc.workspace = true
 tempfile.workspace = true
+
+[lints]
+workspace = true
