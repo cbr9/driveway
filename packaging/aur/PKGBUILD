@@ -27,6 +27,7 @@ package() {
   install -Dm755 target/release/drivevfs "$pkgdir/usr/bin/drivevfs"
   install -Dm755 target/release/drivevfs-gui "$pkgdir/usr/bin/drivevfs-gui"
   install -Dm644 packaging/systemd/drivevfsd.service "$pkgdir/usr/lib/systemd/user/drivevfsd.service"
-  install -Dm644 packaging/desktop/drivevfs-gui.desktop "$pkgdir/usr/share/applications/drivevfs-gui.desktop"
+  install -Dm644 packaging/desktop/dev.drivevfs.Gui.desktop "$pkgdir/usr/share/applications/dev.drivevfs.Gui.desktop"
+  install -Dm644 packaging/icons/dev.drivevfs.Gui.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/dev.drivevfs.Gui.svg"
   install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
 }

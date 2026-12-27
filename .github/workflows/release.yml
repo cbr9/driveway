@@ -1,0 +1,159 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.1.0)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: Build (${{ matrix.nix_system }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            nix_system: x86_64-linux
+            runner: ubuntu-24.04
+          - target: aarch64-unknown-linux-gnu
+            nix_system: aarch64-linux
+            runner: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libgtk-4-dev \
+            libadwaita-1-dev \
+            libfuse3-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Resolve release version
+        id: meta
+        shell: bash
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "artifact=drivevfs-${VERSION}-${{ matrix.target }}.tar.gz" >> "$GITHUB_OUTPUT"
+
+      - name: Build release binaries
+        run: cargo build --release --workspace --locked --target ${{ matrix.target }}
+
+      - name: Package tarball and compute checksums
+        shell: bash
+        run: |
+          VERSION="${{ steps.meta.outputs.version }}"
+          TARGET="${{ matrix.target }}"
+          NIX_SYS="${{ matrix.nix_system }}"
+          STAGE="dist/drivevfs-${VERSION}-${TARGET}"
+          TARBALL="dist/${{ steps.meta.outputs.artifact }}"
+          rm -rf dist && mkdir -p \
+            "$STAGE/bin" \
+            "$STAGE/share/applications" \
+            "$STAGE/share/icons/hicolor/scalable/apps" \
+            "$STAGE/lib/systemd/user"
+
+          for bin in drivevfsd drivevfs drivevfs-gui; do
+            install -Dm755 "target/${TARGET}/release/${bin}" "$STAGE/bin/${bin}"
+            strip "$STAGE/bin/${bin}"
+          done
+
+          install -Dm644 packaging/desktop/dev.drivevfs.Gui.desktop \
+            "$STAGE/share/applications/dev.drivevfs.Gui.desktop"
+          install -Dm644 packaging/icons/dev.drivevfs.Gui.svg \
+            "$STAGE/share/icons/hicolor/scalable/apps/dev.drivevfs.Gui.svg"
+          install -Dm644 packaging/systemd/drivevfsd.service \
+            "$STAGE/lib/systemd/user/drivevfsd.service"
+          install -Dm644 README.md "$STAGE/README.md"
+
+          tar -C dist -czf "$TARBALL" "drivevfs-${VERSION}-${TARGET}"
+
+          SHA256="$(sha256sum "$TARBALL" | awk '{print $1}')"
+          SRI="sha256-$(openssl dgst -sha256 -binary "$TARBALL" | openssl base64 -A)"
+          cat > "dist/meta-${NIX_SYS}.json" <<EOF
+          {
+            "nix_system": "${NIX_SYS}",
+            "artifact": "${{ steps.meta.outputs.artifact }}",
+            "sha256": "${SHA256}",
+            "sri": "${SRI}"
+          }
+          EOF
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.nix_system }}
+          path: |
+            dist/${{ steps.meta.outputs.artifact }}
+            dist/meta-${{ matrix.nix_system }}.json
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt and release-hashes.json
+        shell: bash
+        run: |
+          TAG="${{ inputs.tag || github.ref_name }}"
+          VERSION="${TAG#v}"
+          REPO="${{ github.repository }}"
+          mkdir -p out
+          cp artifacts/*.tar.gz out/
+          (cd out && sha256sum *.tar.gz > SHA256SUMS.txt)
+
+          python3 - "$VERSION" "$REPO" <<'PY'
+          import glob, json, sys
+          version, repo = sys.argv[1], sys.argv[2]
+          targets = {}
+          for path in sorted(glob.glob("artifacts/meta-*.json")):
+              with open(path, "r", encoding="utf-8") as fh:
+                  entry = json.load(fh)
+              targets[entry["nix_system"]] = {
+                  "artifact": entry["artifact"],
+                  "sha256": entry["sha256"],
+                  "sri": entry["sri"],
+              }
+          with open("out/release-hashes.json", "w", encoding="utf-8") as fh:
+              json.dump({"version": version, "repo": repo, "targets": targets}, fh, indent=2)
+              fh.write("\n")
+          PY
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          files: |
+            out/*.tar.gz
+            out/SHA256SUMS.txt
+            out/release-hashes.json
