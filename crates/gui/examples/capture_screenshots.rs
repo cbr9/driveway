@@ -72,6 +72,8 @@ impl DaemonService for DemoDaemon {
                         pinned: true,
                         dirty: false,
                         read_only: false,
+                        web_view_link: None,
+                        mtime: now,
                     },
                     NodeSummary {
                         inode: 102,
@@ -83,6 +85,8 @@ impl DaemonService for DemoDaemon {
                         pinned: false,
                         dirty: false,
                         read_only: false,
+                        web_view_link: None,
+                        mtime: now,
                     },
                     NodeSummary {
                         inode: 3,
@@ -94,6 +98,8 @@ impl DaemonService for DemoDaemon {
                         pinned: false,
                         dirty: false,
                         read_only: true,
+                        web_view_link: None,
+                        mtime: now,
                     },
                     NodeSummary {
                         inode: 2,
@@ -105,6 +111,8 @@ impl DaemonService for DemoDaemon {
                         pinned: false,
                         dirty: false,
                         read_only: true,
+                        web_view_link: None,
+                        mtime: now,
                     },
                     NodeSummary {
                         inode: 103,
@@ -116,6 +124,8 @@ impl DaemonService for DemoDaemon {
                         pinned: false,
                         dirty: false,
                         read_only: true,
+                        web_view_link: None,
+                        mtime: now,
                     },
                     NodeSummary {
                         inode: 104,
@@ -127,6 +137,8 @@ impl DaemonService for DemoDaemon {
                         pinned: true,
                         dirty: false,
                         read_only: false,
+                        web_view_link: None,
+                        mtime: now,
                     },
                     NodeSummary {
                         inode: 105,
@@ -138,6 +150,8 @@ impl DaemonService for DemoDaemon {
                         pinned: false,
                         dirty: true,
                         read_only: false,
+                        web_view_link: None,
+                        mtime: now,
                     },
                     NodeSummary {
                         inode: 106,
@@ -149,6 +163,8 @@ impl DaemonService for DemoDaemon {
                         pinned: false,
                         dirty: false,
                         read_only: false,
+                        web_view_link: None,
+                        mtime: now,
                     },
                     NodeSummary {
                         inode: 107,
@@ -160,6 +176,8 @@ impl DaemonService for DemoDaemon {
                         pinned: false,
                         dirty: false,
                         read_only: true,
+                        web_view_link: None,
+                        mtime: now,
                     },
                 ],
             },

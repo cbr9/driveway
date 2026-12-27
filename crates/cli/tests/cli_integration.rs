@@ -112,14 +112,22 @@ async fn cli_commands_drive_live_daemon() {
     .unwrap();
     assert!(pin_out.contains("Pinned 1"));
 
-    let stats_json = run_cli(
-        Cli::try_parse_from([
-            "drivevfs", "--config", cfg_s, "--socket", sock_s, "--json", "cache", "stats",
-        ])
-        .unwrap(),
-    )
-    .await
-    .unwrap();
+    // Pin hydration runs asynchronously; poll cache stats briefly.
+    let mut stats_json = String::new();
+    for _ in 0..40 {
+        stats_json = run_cli(
+            Cli::try_parse_from([
+                "drivevfs", "--config", cfg_s, "--socket", sock_s, "--json", "cache", "stats",
+            ])
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+        if stats_json.contains("\"pinned_bytes\": 1024") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
     assert!(stats_json.contains("\"pinned_bytes\": 1024"));
 
     run_cli(

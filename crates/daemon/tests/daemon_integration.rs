@@ -104,15 +104,22 @@ async fn multi_account_daemon_serves_all_ipc_operations() {
         .unwrap();
     assert!(w_entries.iter().any(|e| e.name == "beta.txt"));
 
-    // Pin alpha.txt and hydrate
+    // Pin alpha.txt and wait briefly for background hydration.
     let pinned = client
         .pin(Some("personal".into()), "/alpha.txt".into(), false)
         .await
         .unwrap();
     assert_eq!(pinned, 1);
 
-    // Cache temp.txt then prune to 0 -> temp.txt evicted, alpha.txt survives
     let p_rt = controller.account("personal").unwrap();
+    for _ in 0..40 {
+        if p_rt.cache.stats().unwrap().pinned_bytes == 2048 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+
+    // Cache temp.txt then prune to 0 -> temp.txt evicted, alpha.txt survives
     let temp = p_rt.store.resolve_path("/temp.txt").unwrap().unwrap();
     p_rt.cache.read_at(temp.inode, 0, 2048).await.unwrap();
     let pruned = client
@@ -183,6 +190,126 @@ async fn multi_account_daemon_serves_all_ipc_operations() {
         .is_empty());
 
     assert!(client.transfers(None).await.unwrap().is_empty());
+
+    cancel.cancel();
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn set_cache_limits_persists_and_reload_config_updates_accounts() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv1 = MockGDriveServer::start().await;
+    let srv2 = MockGDriveServer::start().await;
+    srv1.seed_file("f1", &srv1.root_id(), "one.txt", b"1".to_vec(), true);
+    srv2.seed_file("f2", &srv2.root_id(), "two.txt", b"2".to_vec(), true);
+
+    let creds = Arc::new(MemoryCredentialStore::new());
+    for acc in ["acc1", "acc2"] {
+        creds
+            .save_tokens(
+                acc,
+                &OAuthTokens {
+                    access_token: "tok".into(),
+                    refresh_token: "ref".into(),
+                    expires_at: Utc::now().timestamp() + 3600,
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    let sock = dir.path().join("reload.sock");
+    let cfg_path = dir.path().join("config.toml");
+    let mut cfg = Config {
+        cache_dir: dir.path().join("cache"),
+        data_dir: dir.path().join("data"),
+        ipc_socket_path: sock.clone(),
+        chunk_size_bytes: 1024,
+        upload_chunk_bytes: 256 * 1024,
+        poll_interval_secs: 60,
+        cache_high_watermark_bytes: 1024 * 1024,
+        cache_low_watermark_bytes: 512 * 1024,
+        accounts: vec![AccountConfig {
+            id: "acc1".into(),
+            email: "1@example.com".into(),
+            mount_point: dir.path().join("mnt1"),
+            oauth_client_id: "cid".into(),
+            oauth_client_secret: None,
+            api_base_url: srv1.base_url(),
+            oauth_base_url: srv1.base_url(),
+            include_shared_drives: true,
+            include_shared_with_me: true,
+            read_only: false,
+            use_file_keyring: false,
+        }],
+    };
+    cfg.save(&cfg_path).unwrap();
+
+    let controller = Arc::new(
+        DaemonController::from_config_with_path(
+            &cfg,
+            Some(cfg_path.clone()),
+            RetryPolicy::fast_for_tests(),
+            Some(creds),
+        )
+        .unwrap(),
+    );
+    controller.initial_sync_all().await;
+
+    let server = IpcServer::new(sock.clone(), controller.clone());
+    let listener = server.bind().unwrap();
+    let cancel = CancellationToken::new();
+    let srv_cancel = cancel.clone();
+    let task = tokio::spawn(async move { server.serve_listener(listener, srv_cancel).await.unwrap() });
+
+    let client = IpcClient::new(sock);
+    let mut events = client.subscribe_events().await.unwrap();
+
+    // Persistent cache limits
+    client.set_cache_limits(2 * 1024 * 1024, 1024 * 1024).await.unwrap();
+    let reloaded_cfg = Config::load(&cfg_path).unwrap();
+    assert_eq!(reloaded_cfg.cache_high_watermark_bytes, 2 * 1024 * 1024);
+    assert_eq!(reloaded_cfg.cache_low_watermark_bytes, 1024 * 1024);
+
+    // ReloadConfig adds acc2 live and emits AccountsChanged.
+    cfg = reloaded_cfg;
+    cfg.upsert_account(AccountConfig {
+        id: "acc2".into(),
+        email: "2@example.com".into(),
+        mount_point: dir.path().join("mnt2"),
+        oauth_client_id: "cid".into(),
+        oauth_client_secret: None,
+        api_base_url: srv2.base_url(),
+        oauth_base_url: srv2.base_url(),
+        include_shared_drives: true,
+        include_shared_with_me: true,
+        read_only: false,
+        use_file_keyring: false,
+    });
+    cfg.save(&cfg_path).unwrap();
+    client.reload_config().await.unwrap();
+    assert_eq!(client.status(None).await.unwrap().len(), 2);
+
+    let mut saw_accounts_changed = false;
+    for _ in 0..8 {
+        if let Ok(Some(ev)) =
+            tokio::time::timeout(std::time::Duration::from_millis(200), events.recv()).await
+        {
+            if matches!(ev, drivevfs_ipc::IpcEvent::AccountsChanged) {
+                saw_accounts_changed = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_accounts_changed);
+
+    // ReloadConfig removes acc1 live.
+    cfg.accounts.retain(|a| a.id != "acc1");
+    cfg.save(&cfg_path).unwrap();
+    client.reload_config().await.unwrap();
+    let remaining = client.status(None).await.unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].account_id, "acc2");
 
     cancel.cancel();
     task.await.unwrap();

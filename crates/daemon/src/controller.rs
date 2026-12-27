@@ -1,6 +1,7 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -13,6 +14,7 @@ use drivevfs_cache::BlockCache;
 use drivevfs_core::config::{AccountConfig, Config};
 use drivevfs_core::credentials::{CredentialStore, FileCredentialStore};
 use drivevfs_core::error::{CoreError, CoreResult};
+use drivevfs_core::model::NodeKind;
 use drivevfs_gdrive::{
     build_http_client_for_url, GDriveClient, KeyringCredentialStore, RetryPolicy, TokenManager,
 };
@@ -22,7 +24,7 @@ use drivevfs_ipc::{
 };
 use drivevfs_store::Store;
 use drivevfs_sync::{SyncEngine, SyncEvent, TransferTracker};
-use drivevfs_vfs::{mount_unprivileged, DriveFs};
+use drivevfs_vfs::{cleanup_stale_mount, mount_unprivileged, DriveFs};
 
 pub struct AccountRuntime {
     pub account_id: String,
@@ -33,18 +35,36 @@ pub struct AccountRuntime {
     pub engine: Arc<SyncEngine>,
     pub fs: DriveFs,
     pub sync_notify: Arc<Notify>,
+    cancel: CancellationToken,
     mount_handle: Mutex<Option<MountHandle>>,
 }
 
 pub struct DaemonController {
-    accounts: HashMap<String, Arc<AccountRuntime>>,
-    ordered_ids: Vec<String>,
+    config_path: Option<PathBuf>,
+    config: std::sync::Mutex<Config>,
+    retry_policy: RetryPolicy,
+    override_creds: Option<Arc<dyn CredentialStore>>,
+    accounts: RwLock<HashMap<String, Arc<AccountRuntime>>>,
+    ordered_ids: RwLock<Vec<String>>,
     events: broadcast::Sender<IpcEvent>,
+    background_cancel: std::sync::Mutex<Option<CancellationToken>>,
+    fuse_enabled: AtomicBool,
+    uid: u32,
+    gid: u32,
 }
 
 impl DaemonController {
     pub fn from_config(
         cfg: &Config,
+        retry_policy: RetryPolicy,
+        override_creds: Option<Arc<dyn CredentialStore>>,
+    ) -> CoreResult<Self> {
+        Self::from_config_with_path(cfg, None, retry_policy, override_creds)
+    }
+
+    pub fn from_config_with_path(
+        cfg: &Config,
+        config_path: Option<PathBuf>,
         retry_policy: RetryPolicy,
         override_creds: Option<Arc<dyn CredentialStore>>,
     ) -> CoreResult<Self> {
@@ -55,14 +75,7 @@ impl DaemonController {
         let gid = unsafe { libc::getgid() };
 
         for acc in &cfg.accounts {
-            let creds: Arc<dyn CredentialStore> = if let Some(ref c) = override_creds {
-                c.clone()
-            } else if acc.use_file_keyring {
-                Arc::new(FileCredentialStore::new(cfg.keyring_dir()))
-            } else {
-                Arc::new(KeyringCredentialStore::new())
-            };
-
+            let creds = make_creds(cfg, acc, &override_creds);
             let runtime = build_account_runtime(cfg, acc, creds, retry_policy.clone(), uid, gid)?;
             bridge_events(runtime.engine.tracker().subscribe(), events.clone());
             ordered_ids.push(acc.id.clone());
@@ -70,102 +83,246 @@ impl DaemonController {
         }
 
         Ok(Self {
-            accounts,
-            ordered_ids,
+            config_path,
+            config: std::sync::Mutex::new(cfg.clone()),
+            retry_policy,
+            override_creds,
+            accounts: RwLock::new(accounts),
+            ordered_ids: RwLock::new(ordered_ids),
             events,
+            background_cancel: std::sync::Mutex::new(None),
+            fuse_enabled: AtomicBool::new(false),
+            uid,
+            gid,
         })
     }
 
     pub fn account(&self, id: &str) -> Option<Arc<AccountRuntime>> {
-        self.accounts.get(id).cloned()
+        self.accounts.read().unwrap().get(id).cloned()
     }
 
-    pub fn account_ids(&self) -> &[String] {
-        &self.ordered_ids
+    pub fn account_ids(&self) -> Vec<String> {
+        self.ordered_ids.read().unwrap().clone()
     }
 
     fn resolve_targets(&self, account_id: Option<&str>) -> CoreResult<Vec<Arc<AccountRuntime>>> {
+        let map = self.accounts.read().unwrap();
         if let Some(id) = account_id {
-            let rt = self
-                .accounts
+            let rt = map
                 .get(id)
                 .ok_or_else(|| CoreError::NotFound(format!("unknown account '{id}'")))?;
             return Ok(vec![rt.clone()]);
         }
-        Ok(self
-            .ordered_ids
-            .iter()
-            .filter_map(|id| self.accounts.get(id).cloned())
-            .collect())
+        let ids = self.ordered_ids.read().unwrap();
+        Ok(ids.iter().filter_map(|id| map.get(id).cloned()).collect())
     }
 
     fn resolve_one(&self, account_id: Option<&str>) -> CoreResult<Arc<AccountRuntime>> {
+        let map = self.accounts.read().unwrap();
         if let Some(id) = account_id {
-            return self
-                .accounts
+            return map
                 .get(id)
                 .cloned()
                 .ok_or_else(|| CoreError::NotFound(format!("unknown account '{id}'")));
         }
-        let first = self
-            .ordered_ids
+        let ids = self.ordered_ids.read().unwrap();
+        let first = ids
             .first()
             .ok_or_else(|| CoreError::InvalidConfig("no accounts configured".into()))?;
-        self.accounts
-            .get(first)
+        map.get(first)
             .cloned()
             .ok_or_else(|| CoreError::InvalidConfig("no accounts configured".into()))
     }
 
     pub async fn initial_sync_all(&self) {
-        for id in &self.ordered_ids {
-            if let Some(rt) = self.accounts.get(id) {
-                let needs_sync = rt
-                    .store
-                    .sync_meta()
-                    .ok()
-                    .flatten()
-                    .and_then(|m| m.start_page_token)
-                    .is_none();
-                if needs_sync {
-                    if let Err(e) = rt.engine.full_sync().await {
-                        warn!(account = %id, error = %e, "initial full_sync failed");
-                    }
+        let targets = self.resolve_targets(None).unwrap_or_default();
+        for rt in targets {
+            let needs_sync = rt
+                .store
+                .sync_meta()
+                .ok()
+                .flatten()
+                .and_then(|m| m.start_page_token)
+                .is_none();
+            if needs_sync {
+                if let Err(e) = rt.engine.full_sync().await {
+                    warn!(account = %rt.account_id, error = %e, "initial full_sync failed");
                 }
             }
         }
     }
 
     pub async fn mount_all(&self) -> CoreResult<()> {
-        for id in &self.ordered_ids {
-            if let Some(rt) = self.accounts.get(id) {
-                info!(account = %id, mount_point = ?rt.mount_point, "mounting fuse3 filesystem");
-                let handle = mount_unprivileged(rt.fs.clone(), &rt.mount_point, rt.read_only).await?;
-                *rt.mount_handle.lock().await = Some(handle);
+        self.fuse_enabled.store(true, Ordering::Relaxed);
+        let targets = self.resolve_targets(None).unwrap_or_default();
+        for rt in targets {
+            info!(account = %rt.account_id, mount_point = ?rt.mount_point, "mounting fuse3 filesystem");
+            cleanup_stale_mount(&rt.mount_point);
+            match mount_unprivileged(rt.fs.clone(), &rt.mount_point, rt.read_only).await {
+                Ok(handle) => {
+                    *rt.mount_handle.lock().await = Some(handle);
+                }
+                Err(e) => {
+                    warn!(account = %rt.account_id, mount_point = ?rt.mount_point, error = %e, "failed mounting account; continuing with remaining accounts");
+                    rt.engine
+                        .tracker()
+                        .mark_error(false, format!("mount failed: {e}"));
+                }
             }
         }
         Ok(())
     }
 
     pub async fn unmount_all(&self) {
-        for id in &self.ordered_ids {
-            if let Some(rt) = self.accounts.get(id) {
-                if let Some(handle) = rt.mount_handle.lock().await.take() {
-                    info!(account = %id, mount_point = ?rt.mount_point, "unmounting fuse3 filesystem");
-                    if let Err(e) = handle.unmount().await {
-                        warn!(account = %id, error = %e, "unmount error");
-                    }
+        let targets = self.resolve_targets(None).unwrap_or_default();
+        for rt in targets {
+            rt.cancel.cancel();
+            if let Some(handle) = rt.mount_handle.lock().await.take() {
+                info!(account = %rt.account_id, mount_point = ?rt.mount_point, "unmounting fuse3 filesystem");
+                if let Err(e) = handle.unmount().await {
+                    warn!(account = %rt.account_id, error = %e, "unmount error");
                 }
             }
         }
     }
 
     pub fn run_all_background(&self, cancel: CancellationToken) {
-        for id in &self.ordered_ids {
-            if let Some(rt) = self.accounts.get(id) {
-                rt.engine.clone().run_background(cancel.clone());
+        *self.background_cancel.lock().unwrap() = Some(cancel.clone());
+        let targets = self.resolve_targets(None).unwrap_or_default();
+        for rt in targets {
+            spawn_account_background(&rt, &cancel);
+        }
+    }
+
+    pub async fn reload_config(&self) -> CoreResult<()> {
+        let Some(ref path) = self.config_path else {
+            return Ok(());
+        };
+        let new_cfg = Config::load_or_default(path)?;
+        let current_ids: HashSet<String> = self.account_ids().into_iter().collect();
+        let next_ids: HashSet<String> = new_cfg.accounts.iter().map(|a| a.id.clone()).collect();
+
+        // Remove deleted accounts.
+        let mut to_unmount = Vec::new();
+        {
+            let mut map = self.accounts.write().unwrap();
+            let mut ids = self.ordered_ids.write().unwrap();
+            ids.retain(|id| {
+                if !next_ids.contains(id) {
+                    if let Some(rt) = map.remove(id) {
+                        to_unmount.push(rt);
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        for rt in to_unmount {
+            info!(account = %rt.account_id, "removing account after config reload");
+            rt.cancel.cancel();
+            if let Some(handle) = rt.mount_handle.lock().await.take() {
+                if let Err(e) = handle.unmount().await {
+                    warn!(account = %rt.account_id, error = %e, "unmount error on reload");
+                }
             }
         }
+
+        // Add new accounts and update watermarks on existing accounts.
+        let bg_cancel = self.background_cancel.lock().unwrap().clone();
+        let fuse_on = self.fuse_enabled.load(Ordering::Relaxed);
+        let mut added_runtimes = Vec::new();
+        for acc in &new_cfg.accounts {
+            if current_ids.contains(&acc.id) {
+                if let Some(rt) = self.account(&acc.id) {
+                    let _ = rt.cache.set_watermarks(
+                        new_cfg.cache_high_watermark_bytes,
+                        new_cfg.cache_low_watermark_bytes,
+                    );
+                }
+                continue;
+            }
+            let creds = make_creds(&new_cfg, acc, &self.override_creds);
+            let rt = Arc::new(build_account_runtime(
+                &new_cfg,
+                acc,
+                creds,
+                self.retry_policy.clone(),
+                self.uid,
+                self.gid,
+            )?);
+            bridge_events(rt.engine.tracker().subscribe(), self.events.clone());
+            {
+                let mut map = self.accounts.write().unwrap();
+                let mut ids = self.ordered_ids.write().unwrap();
+                ids.push(acc.id.clone());
+                map.insert(acc.id.clone(), rt.clone());
+            }
+            added_runtimes.push(rt);
+        }
+
+        for rt in added_runtimes {
+            info!(account = %rt.account_id, "activating newly added account");
+            let needs_sync = rt
+                .store
+                .sync_meta()
+                .ok()
+                .flatten()
+                .and_then(|m| m.start_page_token)
+                .is_none();
+            if needs_sync {
+                if let Err(e) = rt.engine.full_sync().await {
+                    warn!(account = %rt.account_id, error = %e, "initial sync failed for new account");
+                }
+            }
+            if fuse_on {
+                cleanup_stale_mount(&rt.mount_point);
+                match mount_unprivileged(rt.fs.clone(), &rt.mount_point, rt.read_only).await {
+                    Ok(handle) => {
+                        *rt.mount_handle.lock().await = Some(handle);
+                    }
+                    Err(e) => {
+                        warn!(account = %rt.account_id, error = %e, "mount failed for new account");
+                        rt.engine
+                            .tracker()
+                            .mark_error(false, format!("mount failed: {e}"));
+                    }
+                }
+            }
+            if let Some(ref cancel) = bg_cancel {
+                spawn_account_background(&rt, cancel);
+            }
+        }
+
+        *self.config.lock().unwrap() = new_cfg;
+        let _ = self.events.send(IpcEvent::AccountsChanged);
+        Ok(())
+    }
+}
+
+fn spawn_account_background(rt: &Arc<AccountRuntime>, global_cancel: &CancellationToken) {
+    let rt_tok = rt.cancel.clone();
+    let global = global_cancel.clone();
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = global.cancelled() => rt_tok.cancel(),
+            _ = rt_tok.cancelled() => {}
+        }
+    });
+    rt.engine.clone().run_background(rt.cancel.clone());
+}
+
+fn make_creds(
+    cfg: &Config,
+    acc: &AccountConfig,
+    override_creds: &Option<Arc<dyn CredentialStore>>,
+) -> Arc<dyn CredentialStore> {
+    if let Some(ref c) = override_creds {
+        c.clone()
+    } else if acc.use_file_keyring {
+        Arc::new(FileCredentialStore::new(cfg.keyring_dir()))
+    } else {
+        Arc::new(KeyringCredentialStore::new())
     }
 }
 
@@ -228,6 +385,22 @@ fn build_account_runtime(
         uid,
         gid,
     );
+    let cancel = CancellationToken::new();
+    let (inv_tx, mut inv_rx) = tokio::sync::mpsc::unbounded_channel();
+    engine.set_invalidation_sender(inv_tx);
+    let fs_for_inv = fs.clone();
+    let cancel_for_inv = cancel.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = cancel_for_inv.cancelled() => break,
+                maybe_ev = inv_rx.recv() => {
+                    let Some(ev) = maybe_ev else { break; };
+                    fs_for_inv.invalidate_kernel(ev).await;
+                }
+            }
+        }
+    });
 
     Ok(AccountRuntime {
         account_id: acc.id.clone(),
@@ -238,6 +411,7 @@ fn build_account_runtime(
         engine,
         fs,
         sync_notify,
+        cancel,
         mount_handle: Mutex::new(None),
     })
 }
@@ -331,6 +505,8 @@ impl DaemonController {
                 let mut entries = Vec::with_capacity(children.len());
                 for c in children {
                     let full_path = rt.store.inode_to_path(c.inode)?;
+                    let fallback_link = (!c.is_local_only_id() && c.kind != NodeKind::VirtualFolder)
+                        .then(|| format!("https://drive.google.com/open?id={}", c.remote_id));
                     entries.push(NodeSummary {
                         inode: c.inode,
                         name: c.display_name,
@@ -341,6 +517,8 @@ impl DaemonController {
                         pinned: c.pinned,
                         dirty: c.dirty,
                         read_only: c.read_only,
+                        web_view_link: c.web_view_link.or(fallback_link),
+                        mtime: c.mtime,
                     });
                 }
                 Ok(IpcResponse::DirListing { entries })
@@ -356,9 +534,18 @@ impl DaemonController {
                     .resolve_path(&path)?
                     .ok_or_else(|| CoreError::NotFound(format!("path '{path}'")))?;
                 let files = rt.store.set_pinned(node.inode, true, recursive)?;
-                rt.engine.hydrate_pinned(&files).await?;
+                let affected = files.len();
+                if !files.is_empty() {
+                    let engine = rt.engine.clone();
+                    let account_id = rt.account_id.clone();
+                    tokio::spawn(async move {
+                        if let Err(e) = engine.hydrate_pinned(&files).await {
+                            warn!(account = %account_id, error = %e, "background pin hydration failed");
+                        }
+                    });
+                }
                 Ok(IpcResponse::PinnedCount {
-                    affected_files: files.len(),
+                    affected_files: affected,
                 })
             }
             IpcRequest::Unpin {
@@ -437,10 +624,28 @@ impl DaemonController {
                 high_watermark_bytes,
                 low_watermark_bytes,
             } => {
+                if low_watermark_bytes > high_watermark_bytes {
+                    return Err(CoreError::InvalidConfig(
+                        "low watermark must be <= high watermark".into(),
+                    ));
+                }
                 for rt in self.resolve_targets(None)? {
                     rt.cache
                         .set_watermarks(high_watermark_bytes, low_watermark_bytes)?;
                 }
+                let updated_cfg = {
+                    let mut cfg = self.config.lock().unwrap();
+                    cfg.cache_high_watermark_bytes = high_watermark_bytes;
+                    cfg.cache_low_watermark_bytes = low_watermark_bytes;
+                    cfg.clone()
+                };
+                if let Some(ref path) = self.config_path {
+                    updated_cfg.save(path)?;
+                }
+                Ok(IpcResponse::Ok)
+            }
+            IpcRequest::ReloadConfig => {
+                self.reload_config().await?;
                 Ok(IpcResponse::Ok)
             }
             IpcRequest::SyncNow { account_id } => {

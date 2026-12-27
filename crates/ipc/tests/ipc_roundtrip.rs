@@ -148,6 +148,7 @@ fn wire_format_contract_matches_external_clients() {
             "sync_now",
             vec!["account_id"],
         ),
+        (IpcRequest::ReloadConfig, "reload_config", vec![]),
     ];
 
     for (req, expected_op, expected_keys) in reqs {
@@ -177,9 +178,26 @@ fn wire_format_contract_matches_external_clients() {
             pinned: false,
             dirty: false,
             read_only: true,
+            web_view_link: Some("https://docs.google.com/document/d/plan".into()),
+            mtime: 1_700_000_000,
         }],
     })
     .unwrap();
+    // Backwards compatibility: older payloads omit web_view_link and mtime.
+    let legacy_summary: NodeSummary = serde_json::from_value(serde_json::json!({
+        "inode": 1,
+        "name": "legacy.txt",
+        "path": "/legacy.txt",
+        "kind": "file",
+        "size": 10,
+        "local_state": "cloud_only",
+        "pinned": false,
+        "dirty": false,
+        "read_only": false
+    }))
+    .unwrap();
+    assert_eq!(legacy_summary.web_view_link, None);
+    assert_eq!(legacy_summary.mtime, 0);
     assert_eq!(dir_val["kind"].as_str(), Some("dir_listing"));
     assert_eq!(
         dir_val["entries"][0]["kind"].as_str(),

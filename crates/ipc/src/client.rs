@@ -209,6 +209,14 @@ impl IpcClient {
         }
     }
 
+    pub async fn reload_config(&self) -> CoreResult<()> {
+        match self.request(&IpcRequest::ReloadConfig).await? {
+            IpcResponse::Ok => Ok(()),
+            IpcResponse::Error { message } => Err(CoreError::Other(message)),
+            other => Err(CoreError::Other(format!("unexpected reload_config reply: {other:?}"))),
+        }
+    }
+
     pub async fn subscribe_events(&self) -> CoreResult<mpsc::Receiver<IpcEvent>> {
         let stream = UnixStream::connect(&self.socket_path)
             .await

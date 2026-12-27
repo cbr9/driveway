@@ -372,6 +372,8 @@ mod tests {
             pinned,
             dirty,
             read_only: false,
+            web_view_link: None,
+            mtime: 0,
         }
     }
 

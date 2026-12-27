@@ -32,6 +32,10 @@ pub struct NodeSummary {
     pub pinned: bool,
     pub dirty: bool,
     pub read_only: bool,
+    #[serde(default)]
+    pub web_view_link: Option<String>,
+    #[serde(default)]
+    pub mtime: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -102,6 +106,7 @@ pub enum IpcRequest {
         account_id: Option<String>,
         paused: bool,
     },
+    ReloadConfig,
     SubscribeEvents,
 }
 
@@ -139,4 +144,5 @@ pub enum IpcEvent {
         conflict_id: i64,
         status: ConflictStatus,
     },
+    AccountsChanged,
 }

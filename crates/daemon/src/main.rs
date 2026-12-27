@@ -34,8 +34,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cfg = Config::load_or_default(&cfg_path)?;
     info!(config = ?cfg_path, accounts = cfg.accounts.len(), "starting drivevfsd");
 
-    let controller = Arc::new(DaemonController::from_config(
+    let controller = Arc::new(DaemonController::from_config_with_path(
         &cfg,
+        Some(cfg_path),
         RetryPolicy::default(),
         None,
     )?);

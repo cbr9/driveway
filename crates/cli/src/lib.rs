@@ -197,6 +197,7 @@ pub async fn run_cli(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
                 use_file_keyring: file_keyring,
             });
             cfg.save(&cfg_path)?;
+            let _ = client.reload_config().await;
             Ok(format!(
                 "Logged in account '{account}'. Mount point: {}",
                 mount_point.display()
@@ -220,6 +221,7 @@ pub async fn run_cli(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
             creds.delete_tokens(&target_id).await?;
             cfg.accounts.retain(|a| a.id != target_id);
             cfg.save(&cfg_path)?;
+            let _ = client.reload_config().await;
             Ok(format!("Logged out account '{target_id}'."))
         }
         Command::Status { account } => {
