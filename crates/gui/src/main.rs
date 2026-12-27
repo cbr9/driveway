@@ -71,7 +71,7 @@ async fn refresh_tray_status(handle: &ksni::Handle<DriveTray>, client: &IpcClien
             let syncing = accounts.iter().any(|a| a.syncing);
             let attention: usize = accounts
                 .iter()
-                .map(|a| a.open_conflicts + a.pending_deletions)
+                .map(|a| a.open_conflicts + a.pending_deletions + usize::from(a.auth_required))
                 .sum();
             let mnt = accounts.first().map(|a| PathBuf::from(&a.mount_point));
             handle

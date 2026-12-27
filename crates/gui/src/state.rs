@@ -1,7 +1,9 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use driveway_core::mime::{MY_DRIVE_WEB_URL, SHARED_DRIVES_WEB_URL, SHARED_WITH_ME_WEB_URL};
 use driveway_core::model::{
     ConflictRecord, ConflictResolution, LocalState, PendingDeletionAction, PendingDeletionRecord,
     TransferStatus,
@@ -212,9 +214,32 @@ pub enum Message {
     ToggleTheme,
     SearchChanged(String),
     ClearSearch,
+    ToggleGlobalSearch(bool),
+    SearchResultsLoaded(Result<Vec<NodeSummary>, String>),
     SetFileFilter(FileFilter),
     OpenMountFolder,
+    OpenMyDriveWeb,
+    OpenCurrentFolderWeb,
     OpenInDrive(String),
+    CopyDriveLink(String),
+    ShowFileDetails(NodeSummary),
+    EditBackup(BackupFolderStatus),
+    SaveBackupEdit {
+        backup_id: String,
+        remote_path: String,
+        mirror_deletions: bool,
+        excludes: Vec<String>,
+    },
+    ReauthenticateAccount,
+    SignOutAccount,
+    UpdateAccountSettings {
+        confirm_deletions: Option<bool>,
+        include_shared_drives: Option<bool>,
+        include_shared_with_me: Option<bool>,
+        poll_interval_secs: Option<u64>,
+        max_upload_kbps: Option<u64>,
+        max_download_kbps: Option<u64>,
+    },
     ShowConnectAccountDialog,
     IpcEventReceived(IpcEvent),
     ActionDone(Result<String, String>),
@@ -232,6 +257,9 @@ pub struct GuiState {
     pub current_path: String,
     pub entries: Vec<NodeSummary>,
     pub search_query: String,
+    pub global_search: bool,
+    pub search_results: Vec<NodeSummary>,
+    pub folder_web_urls: HashMap<String, String>,
     pub file_filter: FileFilter,
     pub backups: Vec<BackupFolderStatus>,
     pub transfers: Vec<TransferStatus>,
@@ -240,6 +268,10 @@ pub struct GuiState {
     pub cache_stats: Vec<CacheStatsReport>,
     pub high_mb_input: String,
     pub low_mb_input: String,
+    pub poll_interval_secs: u64,
+    pub max_upload_kbps: u64,
+    pub max_download_kbps: u64,
+    pub settings_synced_account: Option<String>,
     pub status_banner: String,
     pub banner_is_error: bool,
     pub connected: bool,
@@ -256,6 +288,9 @@ impl GuiState {
             current_path: "/".into(),
             entries: Vec::new(),
             search_query: String::new(),
+            global_search: false,
+            search_results: Vec::new(),
+            folder_web_urls: HashMap::new(),
             file_filter: FileFilter::All,
             backups: Vec::new(),
             transfers: Vec::new(),
@@ -264,6 +299,10 @@ impl GuiState {
             cache_stats: Vec::new(),
             high_mb_input: "5120".into(),
             low_mb_input: "4096".into(),
+            poll_interval_secs: 15,
+            max_upload_kbps: 0,
+            max_download_kbps: 0,
+            settings_synced_account: None,
             status_banner: "Connecting to drivewayd…".into(),
             banner_is_error: false,
             connected: false,
@@ -298,13 +337,33 @@ impl GuiState {
             .or_else(|| self.cache_stats.first())
     }
 
+    pub fn current_folder_web_url(&self) -> String {
+        match self.current_path.as_str() {
+            "/" => MY_DRIVE_WEB_URL.to_string(),
+            "/Shared with Me" => SHARED_WITH_ME_WEB_URL.to_string(),
+            "/Shared Drives" => SHARED_DRIVES_WEB_URL.to_string(),
+            other => self
+                .folder_web_urls
+                .get(other)
+                .cloned()
+                .unwrap_or_else(|| MY_DRIVE_WEB_URL.to_string()),
+        }
+    }
+
     pub fn filtered_entries(&self) -> Vec<&NodeSummary> {
         let needle = self.search_query.trim().to_ascii_lowercase();
-        self.entries
+        let using_global = self.global_search && !needle.is_empty();
+        let source = if using_global {
+            &self.search_results
+        } else {
+            &self.entries
+        };
+        source
             .iter()
             .filter(|e| {
-                let matches_query =
-                    needle.is_empty() || e.name.to_ascii_lowercase().contains(&needle);
+                let matches_query = using_global
+                    || needle.is_empty()
+                    || e.name.to_ascii_lowercase().contains(&needle);
                 let matches_filter = match self.file_filter {
                     FileFilter::All => true,
                     FileFilter::Pinned => e.pinned,
@@ -349,10 +408,16 @@ impl GuiState {
                 self.selected_account = Some(id.clone());
                 self.current_path = "/".into();
                 self.search_query.clear();
+                self.global_search = false;
+                self.search_results.clear();
+                self.folder_web_urls.clear();
+                self.settings_synced_account = None;
             }
             Message::NavigateDir(path) => {
                 self.current_path = path.clone();
                 self.search_query.clear();
+                self.global_search = false;
+                self.search_results.clear();
             }
             Message::NavigateUp => {
                 if self.current_path != "/" {
@@ -367,10 +432,40 @@ impl GuiState {
                         self.current_path = "/".into();
                     }
                     self.search_query.clear();
+                    self.global_search = false;
+                    self.search_results.clear();
                 }
             }
-            Message::SearchChanged(q) => self.search_query = q.clone(),
-            Message::ClearSearch => self.search_query.clear(),
+            Message::SearchChanged(q) => {
+                self.search_query = q.clone();
+                if q.trim().is_empty() {
+                    self.search_results.clear();
+                }
+            }
+            Message::ClearSearch => {
+                self.search_query.clear();
+                self.search_results.clear();
+            }
+            Message::ToggleGlobalSearch(on) => {
+                self.global_search = *on;
+                if !*on {
+                    self.search_results.clear();
+                }
+            }
+            Message::SearchResultsLoaded(Ok(entries)) => {
+                for e in entries {
+                    if e.kind.is_dir() {
+                        if let Some(ref url) = e.web_view_link {
+                            self.folder_web_urls.insert(e.path.clone(), url.clone());
+                        }
+                    }
+                }
+                self.search_results = entries.clone();
+            }
+            Message::SearchResultsLoaded(Err(e)) => {
+                self.status_banner = format!("Search error: {e}");
+                self.banner_is_error = true;
+            }
             Message::SetFileFilter(f) => self.file_filter = *f,
             Message::ApplyPresetLimits { high_mb, low_mb } => {
                 self.high_mb_input = high_mb.to_string();
@@ -378,10 +473,36 @@ impl GuiState {
             }
             Message::StatusLoaded(Ok(accounts)) => {
                 self.connected = true;
-                if self.selected_account.is_none() {
+                let selected_missing = self
+                    .selected_account
+                    .as_deref()
+                    .map(|sel| !accounts.iter().any(|a| a.account_id == sel))
+                    .unwrap_or(true);
+                if selected_missing {
                     self.selected_account = accounts.first().map(|a| a.account_id.clone());
+                    self.settings_synced_account = None;
                 }
                 self.accounts = accounts.clone();
+                let sync_needed = self.settings_synced_account.as_deref()
+                    != self.selected_account.as_deref()
+                    || self.settings_synced_account.is_none();
+                if sync_needed {
+                    if let Some((acc_id, poll, up, down)) =
+                        self.active_account_status().map(|acc| {
+                            (
+                                acc.account_id.clone(),
+                                acc.poll_interval_secs,
+                                acc.max_upload_kbps,
+                                acc.max_download_kbps,
+                            )
+                        })
+                    {
+                        self.poll_interval_secs = poll;
+                        self.max_upload_kbps = up;
+                        self.max_download_kbps = down;
+                        self.settings_synced_account = Some(acc_id);
+                    }
+                }
                 if self.status_banner.starts_with("Connecting")
                     || self.status_banner.starts_with("Disconnected")
                 {
@@ -395,6 +516,13 @@ impl GuiState {
                 self.banner_is_error = true;
             }
             Message::DirLoaded(Ok(entries)) => {
+                for e in entries {
+                    if e.kind.is_dir() {
+                        if let Some(ref url) = e.web_view_link {
+                            self.folder_web_urls.insert(e.path.clone(), url.clone());
+                        }
+                    }
+                }
                 self.entries = entries.clone();
             }
             Message::DirLoaded(Err(e)) => {
@@ -499,6 +627,7 @@ impl GuiState {
             Message::ActionDone(Ok(text)) => {
                 self.status_banner = text.clone();
                 self.banner_is_error = false;
+                self.settings_synced_account = None;
             }
             Message::ActionDone(Err(e)) => {
                 self.status_banner = format!("Error: {e}");
@@ -853,5 +982,75 @@ mod tests {
         }));
         assert_eq!(st.pending_deletions.len(), 1);
         assert_eq!(st.active_account_status().unwrap().pending_deletions, 0);
+    }
+
+    #[test]
+    fn resolves_folder_web_urls_global_search_and_auth_required() {
+        let mut st = GuiState::new(PathBuf::from("/tmp/d.sock"));
+        assert_eq!(st.current_folder_web_url(), MY_DRIVE_WEB_URL);
+
+        let mut projects = sample_node("Projects", LocalState::Pinned, true, false);
+        projects.kind = NodeKind::Folder;
+        projects.path = "/Projects".into();
+        projects.web_view_link = Some("https://drive.google.com/drive/folders/fld-1".into());
+        st.apply_pure(&Message::DirLoaded(Ok(vec![projects])));
+
+        st.apply_pure(&Message::NavigateDir("/Projects".into()));
+        assert_eq!(
+            st.current_folder_web_url(),
+            "https://drive.google.com/drive/folders/fld-1"
+        );
+        st.apply_pure(&Message::NavigateDir("/Shared with Me".into()));
+        assert_eq!(st.current_folder_web_url(), SHARED_WITH_ME_WEB_URL);
+        st.apply_pure(&Message::NavigateDir("/Shared Drives".into()));
+        assert_eq!(st.current_folder_web_url(), SHARED_DRIVES_WEB_URL);
+
+        let hit = sample_node("Budget.xlsx", LocalState::Pinned, true, false);
+        st.apply_pure(&Message::ToggleGlobalSearch(true));
+        st.apply_pure(&Message::SearchChanged("bud".into()));
+        st.apply_pure(&Message::SearchResultsLoaded(Ok(vec![hit])));
+        assert_eq!(st.filtered_entries().len(), 1);
+        assert_eq!(st.filtered_entries()[0].name, "Budget.xlsx");
+        st.apply_pure(&Message::SetFileFilter(FileFilter::CloudOnly));
+        assert!(st.filtered_entries().is_empty());
+        st.apply_pure(&Message::SetFileFilter(FileFilter::All));
+        st.apply_pure(&Message::ToggleGlobalSearch(false));
+        assert!(st.search_results.is_empty());
+
+        st.apply_pure(&Message::StatusLoaded(Ok(vec![AccountStatus {
+            account_id: "personal".into(),
+            email: "me@example.com".into(),
+            mount_point: "/home/me/GoogleDrive".into(),
+            online: true,
+            paused: false,
+            syncing: false,
+            auth_required: false,
+            last_sync_at: None,
+            last_error: None,
+            quota_limit: Some(1000),
+            quota_usage: 100,
+            pending_uploads: 0,
+            open_conflicts: 0,
+            pending_deletions: 0,
+            cached_bytes: 0,
+            confirm_deletions: true,
+            include_shared_drives: true,
+            include_shared_with_me: true,
+            poll_interval_secs: 45,
+            max_upload_kbps: 1024,
+            max_download_kbps: 2048,
+        }])));
+        assert_eq!(st.poll_interval_secs, 45);
+        assert_eq!(st.max_upload_kbps, 1024);
+        assert_eq!(st.max_download_kbps, 2048);
+
+        st.apply_pure(&Message::IpcEventReceived(IpcEvent::StatusChanged {
+            account_id: "personal".into(),
+            online: false,
+            paused: false,
+            syncing: false,
+            auth_required: true,
+        }));
+        assert!(st.active_account_status().unwrap().auth_required);
     }
 }

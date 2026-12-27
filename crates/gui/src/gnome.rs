@@ -1,4 +1,5 @@
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,6 +11,7 @@ use driveway_core::config::{
     AccountConfig, Config, DEFAULT_API_BASE_URL, DEFAULT_OAUTH_BASE_URL,
 };
 use driveway_core::credentials::{CredentialStore, FileCredentialStore};
+use driveway_core::mime::{drive_web_url, MY_DRIVE_WEB_URL};
 use driveway_core::model::{
     ConflictResolution, LocalState, NodeKind, PendingDeletionAction, TransferDirection,
     TransferState,
@@ -18,7 +20,7 @@ use driveway_gdrive::{
     build_http_client_for_url, run_pkce_loopback_login_with_options, KeyringCredentialStore,
     DEFAULT_OAUTH_TIMEOUT,
 };
-use driveway_ipc::{IpcClient, IpcEvent, NodeSummary};
+use driveway_ipc::{BackupFolderStatus, IpcClient, IpcEvent, NodeSummary};
 use gtk::gdk;
 use gtk::glib;
 use gtk4 as gtk;
@@ -91,9 +93,13 @@ struct Widgets {
     quota_bar: gtk::ProgressBar,
     quota_label: gtk::Label,
     open_folder_btn: gtk::Button,
+    open_web_btn: gtk::Button,
     pause_btn: gtk::Button,
+    auth_banner: adw::Banner,
     search_toggle: gtk::ToggleButton,
     search_bar: gtk::SearchBar,
+    search_entry: gtk::SearchEntry,
+    global_search_btn: gtk::ToggleButton,
     filter_buttons: Vec<(FileFilter, gtk::ToggleButton)>,
     stack: gtk::Stack,
     // Files page
@@ -123,6 +129,14 @@ struct Widgets {
     mount_move_btn: gtk::Button,
     account_status_row: adw::ActionRow,
     account_quota_row: adw::ActionRow,
+    sign_out_btn: gtk::Button,
+    confirm_deletions_row: adw::SwitchRow,
+    shared_drives_row: adw::SwitchRow,
+    shared_with_me_row: adw::SwitchRow,
+    poll_interval_spin: adw::SpinRow,
+    max_upload_spin: adw::SpinRow,
+    max_download_spin: adw::SpinRow,
+    apply_sync_btn: gtk::Button,
     cache_total_row: adw::ActionRow,
     cache_pinned_row: adw::ActionRow,
     cache_dirty_row: adw::ActionRow,
@@ -461,6 +475,10 @@ fn build_ui(
         .tooltip_text("Open Google Drive Folder")
         .sensitive(false)
         .build();
+    let open_web_btn = gtk::Button::builder()
+        .icon_name("web-browser-symbolic")
+        .tooltip_text("Open My Drive on Web")
+        .build();
     let sync_btn = gtk::Button::builder()
         .icon_name("view-refresh-symbolic")
         .tooltip_text("Sync Now")
@@ -471,7 +489,7 @@ fn build_ui(
         .build();
     let search_toggle = gtk::ToggleButton::builder()
         .icon_name("system-search-symbolic")
-        .tooltip_text("Search Files")
+        .tooltip_text("Search Files (Ctrl+F / Ctrl+Shift+F)")
         .build();
 
     let sidebar_toggle_btn = gtk::Button::builder()
@@ -486,12 +504,23 @@ fn build_ui(
     content_header.pack_end(&search_toggle);
     content_header.pack_end(&sync_btn);
     content_header.pack_end(&pause_btn);
+    content_header.pack_end(&open_web_btn);
     content_header.pack_end(&open_folder_btn);
+
+    let auth_banner = adw::Banner::builder()
+        .title("Google session expired — sign in again to resume syncing")
+        .button_label("Sign In Again")
+        .revealed(false)
+        .build();
 
     // --- Files Page ---
     let search_entry = gtk::SearchEntry::builder()
         .placeholder_text("Filter files in current folder…")
         .hexpand(true)
+        .build();
+    let global_search_btn = gtk::ToggleButton::builder()
+        .label("All Drive")
+        .tooltip_text("Search entire Google Drive (Ctrl+Shift+F)")
         .build();
     let filter_box = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
@@ -520,6 +549,7 @@ fn build_ui(
         .margin_end(12)
         .build();
     search_inner.append(&search_entry);
+    search_inner.append(&global_search_btn);
     search_inner.append(&filter_box);
 
     let search_bar = gtk::SearchBar::builder().child(&search_inner).build();
@@ -539,6 +569,18 @@ fn build_ui(
     let breadcrumbs_box = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
         .spacing(2)
+        .hexpand(true)
+        .build();
+    let open_folder_web_btn = gtk::Button::builder()
+        .child(
+            &adw::ButtonContent::builder()
+                .icon_name("web-browser-symbolic")
+                .label("Drive Web")
+                .build(),
+        )
+        .tooltip_text("Open current folder in Google Drive Web")
+        .css_classes(["flat"])
+        .valign(gtk::Align::Center)
         .build();
     let crumb_row = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
@@ -550,6 +592,7 @@ fn build_ui(
         .build();
     crumb_row.append(&up_btn);
     crumb_row.append(&breadcrumbs_box);
+    crumb_row.append(&open_folder_web_btn);
 
     let files_list = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::None)
@@ -760,12 +803,84 @@ fn build_ui(
         .valign(gtk::Align::Center)
         .build();
     add_account_row.add_suffix(&add_account_settings_btn);
+    let sign_out_row = adw::ActionRow::builder()
+        .title("Sign Out")
+        .subtitle("Remove credentials and unmount account")
+        .build();
+    let sign_out_btn = gtk::Button::builder()
+        .label("Sign Out")
+        .valign(gtk::Align::Center)
+        .css_classes(["destructive-action"])
+        .sensitive(false)
+        .build();
+    sign_out_row.add_suffix(&sign_out_btn);
     account_group.add(&account_email_row);
     account_group.add(&account_mount_row);
     account_group.add(&account_status_row);
     account_group.add(&account_quota_row);
     account_group.add(&add_account_row);
+    account_group.add(&sign_out_row);
     settings_page.add(&account_group);
+
+    let sync_group = adw::PreferencesGroup::builder()
+        .title("Sync &amp; Behavior")
+        .description("Live sync preferences persisted to config.toml.")
+        .build();
+    let confirm_deletions_row = adw::SwitchRow::builder()
+        .title("Confirm Deletions")
+        .subtitle("Hold local deletions in the Deletions tab before trashing on Drive")
+        .active(true)
+        .sensitive(false)
+        .build();
+    let shared_drives_row = adw::SwitchRow::builder()
+        .title("Include Shared Drives")
+        .subtitle("Expose Team / Shared Drives under /Shared Drives")
+        .active(true)
+        .sensitive(false)
+        .build();
+    let shared_with_me_row = adw::SwitchRow::builder()
+        .title("Include Shared with Me")
+        .subtitle("Expose shared items under /Shared with Me")
+        .active(true)
+        .sensitive(false)
+        .build();
+    let poll_interval_spin = adw::SpinRow::with_range(5.0, 3600.0, 5.0);
+    poll_interval_spin.set_title("Poll Interval (seconds)");
+    poll_interval_spin.set_subtitle("How often to check Google Drive changes.list");
+    poll_interval_spin.set_value(15.0);
+    poll_interval_spin.set_sensitive(false);
+    sync_group.add(&confirm_deletions_row);
+    sync_group.add(&shared_drives_row);
+    sync_group.add(&shared_with_me_row);
+    sync_group.add(&poll_interval_spin);
+    settings_page.add(&sync_group);
+
+    let bandwidth_group = adw::PreferencesGroup::builder()
+        .title("Bandwidth Limits")
+        .description("Throttle background uploads and downloads (0 = unlimited).")
+        .build();
+    let max_upload_spin = adw::SpinRow::with_range(0.0, 1_048_576.0, 128.0);
+    max_upload_spin.set_title("Max Upload Speed (KiB/s)");
+    max_upload_spin.set_subtitle("0 disables upload throttling");
+    max_upload_spin.set_value(0.0);
+    max_upload_spin.set_sensitive(false);
+    let max_download_spin = adw::SpinRow::with_range(0.0, 1_048_576.0, 128.0);
+    max_download_spin.set_title("Max Download Speed (KiB/s)");
+    max_download_spin.set_subtitle("0 disables download throttling");
+    max_download_spin.set_value(0.0);
+    max_download_spin.set_sensitive(false);
+    let apply_sync_row = plain_action_row("Save Sync & Bandwidth Limits", "Apply poll interval and speed caps immediately");
+    let apply_sync_btn = gtk::Button::builder()
+        .label("Apply")
+        .valign(gtk::Align::Center)
+        .css_classes(["suggested-action"])
+        .sensitive(false)
+        .build();
+    apply_sync_row.add_suffix(&apply_sync_btn);
+    bandwidth_group.add(&max_upload_spin);
+    bandwidth_group.add(&max_download_spin);
+    bandwidth_group.add(&apply_sync_row);
+    settings_page.add(&bandwidth_group);
 
     let cache_group = adw::PreferencesGroup::builder()
         .title("Local Cache")
@@ -854,6 +969,7 @@ fn build_ui(
 
     let content_toolbar = adw::ToolbarView::new();
     content_toolbar.add_top_bar(&content_header);
+    content_toolbar.add_top_bar(&auth_banner);
     content_toolbar.set_content(Some(&stack));
 
     let content_page = adw::NavigationPage::builder()
@@ -922,9 +1038,13 @@ fn build_ui(
             quota_bar,
             quota_label,
             open_folder_btn,
+            open_web_btn,
             pause_btn,
+            auth_banner,
             search_toggle,
             search_bar,
+            search_entry,
+            global_search_btn,
             filter_buttons,
             stack,
             up_btn,
@@ -948,6 +1068,14 @@ fn build_ui(
             mount_move_btn,
             account_status_row,
             account_quota_row,
+            sign_out_btn,
+            confirm_deletions_row,
+            shared_drives_row,
+            shared_with_me_row,
+            poll_interval_spin,
+            max_upload_spin,
+            max_download_spin,
+            apply_sync_btn,
             cache_total_row,
             cache_pinned_row,
             cache_dirty_row,
@@ -1001,6 +1129,24 @@ fn build_ui(
     }
     {
         let c = ctrl.clone();
+        ctrl.widgets.open_web_btn.connect_clicked(move |_| {
+            handle_message(&c, Message::OpenMyDriveWeb);
+        });
+    }
+    {
+        let c = ctrl.clone();
+        open_folder_web_btn.connect_clicked(move |_| {
+            handle_message(&c, Message::OpenCurrentFolderWeb);
+        });
+    }
+    {
+        let c = ctrl.clone();
+        ctrl.widgets.auth_banner.connect_button_clicked(move |_| {
+            handle_message(&c, Message::ReauthenticateAccount);
+        });
+    }
+    {
+        let c = ctrl.clone();
         ctrl.widgets.mount_open_btn.connect_clicked(move |_| {
             handle_message(&c, Message::OpenMountFolder);
         });
@@ -1025,11 +1171,20 @@ fn build_ui(
     }
     {
         let c = ctrl.clone();
-        search_entry.connect_search_changed(move |entry| {
+        ctrl.widgets.search_entry.connect_search_changed(move |entry| {
             if c.suppress.get() {
                 return;
             }
             handle_message(&c, Message::SearchChanged(entry.text().to_string()));
+        });
+    }
+    {
+        let c = ctrl.clone();
+        ctrl.widgets.global_search_btn.connect_toggled(move |b| {
+            if c.suppress.get() {
+                return;
+            }
+            handle_message(&c, Message::ToggleGlobalSearch(b.is_active()));
         });
     }
     for (filter, btn) in &ctrl.widgets.filter_buttons {
@@ -1114,16 +1269,178 @@ fn build_ui(
             handle_message(&c, Message::ShowConnectAccountDialog);
         });
     }
+    {
+        let c = ctrl.clone();
+        ctrl.widgets.sign_out_btn.connect_clicked(move |_| {
+            let label = c
+                .state
+                .borrow()
+                .active_account_status()
+                .map(|a| {
+                    if a.email.is_empty() {
+                        a.account_id.clone()
+                    } else {
+                        format!("{} ({})", a.account_id, a.email)
+                    }
+                })
+                .unwrap_or_else(|| "this account".into());
+            let alert = adw::AlertDialog::new(
+                Some("Sign Out of Google Account?"),
+                Some(&format!(
+                    "Remove stored OAuth credentials and unmount '{label}'? Cloud files in Google Drive will not be deleted."
+                )),
+            );
+            alert.add_responses(&[("cancel", "Cancel"), ("signout", "Sign Out")]);
+            alert.set_response_appearance("signout", adw::ResponseAppearance::Destructive);
+            alert.set_default_response(Some("cancel"));
+            alert.set_close_response("cancel");
+            let c_resp = c.clone();
+            alert.choose(
+                Some(&c.window),
+                gtk::gio::Cancellable::NONE,
+                move |resp| {
+                    if resp == "signout" {
+                        handle_message(&c_resp, Message::SignOutAccount);
+                    }
+                },
+            );
+        });
+    }
+    {
+        let c = ctrl.clone();
+        ctrl.widgets
+            .confirm_deletions_row
+            .connect_active_notify(move |row| {
+                if c.suppress.get() {
+                    return;
+                }
+                handle_message(
+                    &c,
+                    Message::UpdateAccountSettings {
+                        confirm_deletions: Some(row.is_active()),
+                        include_shared_drives: None,
+                        include_shared_with_me: None,
+                        poll_interval_secs: None,
+                        max_upload_kbps: None,
+                        max_download_kbps: None,
+                    },
+                );
+            });
+    }
+    {
+        let c = ctrl.clone();
+        ctrl.widgets
+            .shared_drives_row
+            .connect_active_notify(move |row| {
+                if c.suppress.get() {
+                    return;
+                }
+                handle_message(
+                    &c,
+                    Message::UpdateAccountSettings {
+                        confirm_deletions: None,
+                        include_shared_drives: Some(row.is_active()),
+                        include_shared_with_me: None,
+                        poll_interval_secs: None,
+                        max_upload_kbps: None,
+                        max_download_kbps: None,
+                    },
+                );
+            });
+    }
+    {
+        let c = ctrl.clone();
+        ctrl.widgets
+            .shared_with_me_row
+            .connect_active_notify(move |row| {
+                if c.suppress.get() {
+                    return;
+                }
+                handle_message(
+                    &c,
+                    Message::UpdateAccountSettings {
+                        confirm_deletions: None,
+                        include_shared_drives: None,
+                        include_shared_with_me: Some(row.is_active()),
+                        poll_interval_secs: None,
+                        max_upload_kbps: None,
+                        max_download_kbps: None,
+                    },
+                );
+            });
+    }
+    {
+        let c = ctrl.clone();
+        ctrl.widgets
+            .poll_interval_spin
+            .connect_value_notify(move |s| {
+                if c.suppress.get() {
+                    return;
+                }
+                c.state.borrow_mut().poll_interval_secs = s.value().round().max(5.0) as u64;
+            });
+    }
+    {
+        let c = ctrl.clone();
+        ctrl.widgets
+            .max_upload_spin
+            .connect_value_notify(move |s| {
+                if c.suppress.get() {
+                    return;
+                }
+                c.state.borrow_mut().max_upload_kbps = s.value().round().max(0.0) as u64;
+            });
+    }
+    {
+        let c = ctrl.clone();
+        ctrl.widgets
+            .max_download_spin
+            .connect_value_notify(move |s| {
+                if c.suppress.get() {
+                    return;
+                }
+                c.state.borrow_mut().max_download_kbps = s.value().round().max(0.0) as u64;
+            });
+    }
+    {
+        let c = ctrl.clone();
+        ctrl.widgets.apply_sync_btn.connect_clicked(move |_| {
+            let (poll, up, down) = {
+                let st = c.state.borrow();
+                (st.poll_interval_secs, st.max_upload_kbps, st.max_download_kbps)
+            };
+            handle_message(
+                &c,
+                Message::UpdateAccountSettings {
+                    confirm_deletions: None,
+                    include_shared_drives: None,
+                    include_shared_with_me: None,
+                    poll_interval_secs: Some(poll),
+                    max_upload_kbps: Some(up),
+                    max_download_kbps: Some(down),
+                },
+            );
+        });
+    }
 
-    // Keyboard shortcuts: Ctrl+F search, Alt+Left parent dir, Ctrl+R / F5 sync.
+    // Keyboard shortcuts: Ctrl+F local filter, Ctrl+Shift+F global search, Alt+Left parent dir, Ctrl+R / F5 sync.
     {
         let key_ctrl = gtk::EventControllerKey::new();
         let c = ctrl.clone();
-        let se = search_entry.clone();
+        let se = ctrl.widgets.search_entry.clone();
         key_ctrl.connect_key_pressed(move |_, key, _, mods| {
             let has_ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
+            let has_shift = mods.contains(gdk::ModifierType::SHIFT_MASK);
             let has_alt = mods.contains(gdk::ModifierType::ALT_MASK);
-            if has_ctrl && (key == gdk::Key::f || key == gdk::Key::F) {
+            if has_ctrl && has_shift && (key == gdk::Key::f || key == gdk::Key::F) {
+                if c.state.borrow().tab != Tab::Files {
+                    handle_message(&c, Message::SwitchTab(Tab::Files));
+                }
+                c.widgets.search_bar.set_search_mode(true);
+                handle_message(&c, Message::ToggleGlobalSearch(true));
+                se.grab_focus();
+                return glib::Propagation::Stop;
+            } else if has_ctrl && (key == gdk::Key::f || key == gdk::Key::F) {
                 if c.state.borrow().tab == Tab::Files {
                     let next = !c.widgets.search_bar.is_search_mode();
                     c.widgets.search_bar.set_search_mode(next);
@@ -1308,7 +1625,48 @@ fn refresh_dir(ctrl: &Controller) {
     });
 }
 
+fn trigger_global_search(ctrl: &Controller) {
+    let (acc, query, active) = {
+        let st = ctrl.state.borrow();
+        (
+            st.selected_account.clone(),
+            st.search_query.trim().to_string(),
+            st.global_search,
+        )
+    };
+    if !active || query.is_empty() {
+        return;
+    }
+    spawn_ipc(ctrl, move |c| async move {
+        Message::SearchResultsLoaded(
+            c.search(acc, query, Some(100))
+                .await
+                .map_err(|e| e.to_string()),
+        )
+    });
+}
+
+fn send_auth_notification(ctrl: &Controller, account_id: &str) {
+    if !ctrl.send_notifications {
+        return;
+    }
+    let notif = gtk::gio::Notification::new("Google Drive Sign-In Required");
+    notif.set_body(Some(&format!(
+        "Session expired for account '{account_id}'. Open driveway to sign in again."
+    )));
+    ctrl.app
+        .send_notification(Some(&format!("auth-{account_id}")), &notif);
+}
+
 fn handle_message(ctrl: &Rc<Controller>, msg: Message) {
+    let prev_auth: HashMap<String, bool> = ctrl
+        .state
+        .borrow()
+        .accounts
+        .iter()
+        .map(|a| (a.account_id.clone(), a.auth_required))
+        .collect();
+
     ctrl.state.borrow_mut().apply_pure(&msg);
 
     match msg {
@@ -1316,10 +1674,27 @@ fn handle_message(ctrl: &Rc<Controller>, msg: Message) {
         Message::SelectAccount(_) | Message::NavigateDir(_) | Message::NavigateUp => {
             refresh_dir(ctrl);
         }
+        Message::SearchChanged(_) | Message::ToggleGlobalSearch(true) => {
+            trigger_global_search(ctrl);
+        }
         Message::SetTheme(pref) => {
             apply_color_scheme(pref);
             if ctrl.persist_prefs {
                 let _ = (GuiPrefs { theme: pref }).save_to(&GuiPrefs::default_path());
+            }
+        }
+        Message::OpenMyDriveWeb => match std::process::Command::new("xdg-open")
+            .arg(MY_DRIVE_WEB_URL)
+            .spawn()
+        {
+            Ok(_) => show_toast(ctrl, "Opened My Drive in browser"),
+            Err(e) => show_toast(ctrl, &format!("Could not open browser: {e}")),
+        },
+        Message::OpenCurrentFolderWeb => {
+            let url = ctrl.state.borrow().current_folder_web_url();
+            match std::process::Command::new("xdg-open").arg(&url).spawn() {
+                Ok(_) => show_toast(ctrl, "Opened folder in Google Drive"),
+                Err(e) => show_toast(ctrl, &format!("Could not open browser: {e}")),
             }
         }
         Message::OpenInDrive(url) => match std::process::Command::new("xdg-open").arg(&url).spawn()
@@ -1327,7 +1702,68 @@ fn handle_message(ctrl: &Rc<Controller>, msg: Message) {
             Ok(_) => show_toast(ctrl, "Opened in Google Drive"),
             Err(e) => show_toast(ctrl, &format!("Could not open browser: {e}")),
         },
+        Message::CopyDriveLink(url) => {
+            if let Some(display) = gdk::Display::default() {
+                display.clipboard().set_text(&url);
+                show_toast(ctrl, "Copied Google Drive link");
+            }
+        }
+        Message::ShowFileDetails(node) => show_file_details_dialog(ctrl, &node),
+        Message::EditBackup(backup) => show_edit_backup_dialog(ctrl, &backup),
+        Message::SaveBackupEdit {
+            backup_id,
+            remote_path,
+            mirror_deletions,
+            excludes,
+        } => {
+            let acc = ctrl.state.borrow().selected_account.clone();
+            let remote_opt = (!remote_path.trim().is_empty()).then(|| remote_path.trim().to_string());
+            spawn_ipc(ctrl, move |c| async move {
+                let res = c
+                    .update_backup(acc, backup_id.clone(), remote_opt, Some(mirror_deletions), Some(excludes))
+                    .await
+                    .map(|_| format!("Updated backup '{backup_id}'"))
+                    .map_err(|e| e.to_string());
+                Message::ActionDone(res)
+            });
+        }
+        Message::ReauthenticateAccount => reauthenticate_active_account(ctrl),
+        Message::SignOutAccount => sign_out_active_account(ctrl),
+        Message::UpdateAccountSettings {
+            confirm_deletions,
+            include_shared_drives,
+            include_shared_with_me,
+            poll_interval_secs,
+            max_upload_kbps,
+            max_download_kbps,
+        } => {
+            let acc = ctrl.state.borrow().selected_account.clone();
+            spawn_ipc(ctrl, move |c| async move {
+                let res = c
+                    .update_account_settings(
+                        acc,
+                        confirm_deletions,
+                        include_shared_drives,
+                        include_shared_with_me,
+                        poll_interval_secs,
+                        max_upload_kbps,
+                        max_download_kbps,
+                    )
+                    .await
+                    .map(|_| "Saved account settings".to_string())
+                    .map_err(|e| e.to_string());
+                Message::ActionDone(res)
+            });
+        }
         Message::ShowConnectAccountDialog => show_connect_account_dialog(ctrl),
+        Message::StatusLoaded(Ok(ref accounts)) => {
+            for acc in accounts {
+                let was = prev_auth.get(&acc.account_id).copied().unwrap_or(false);
+                if acc.auth_required && !was {
+                    send_auth_notification(ctrl, &acc.account_id);
+                }
+            }
+        }
         Message::IpcEventReceived(ev) => match ev {
             IpcEvent::ConflictDetected(rec) => {
                 if ctrl.send_notifications {
@@ -1349,13 +1785,21 @@ fn handle_message(ctrl: &Rc<Controller>, msg: Message) {
                 }
                 refresh_dir(ctrl);
             }
+            IpcEvent::StatusChanged {
+                account_id,
+                auth_required,
+                ..
+            } => {
+                let was = prev_auth.get(&account_id).copied().unwrap_or(false);
+                if auth_required && !was {
+                    send_auth_notification(ctrl, &account_id);
+                }
+            }
             IpcEvent::BackupsChanged
             | IpcEvent::AccountsChanged
             | IpcEvent::ConflictResolved { .. }
             | IpcEvent::DeletionResolved { .. } => refresh_all(ctrl),
-            IpcEvent::StatusChanged { .. }
-            | IpcEvent::TransferUpdated(_)
-            | IpcEvent::TransferRemoved { .. } => {}
+            IpcEvent::TransferUpdated(_) | IpcEvent::TransferRemoved { .. } => {}
         },
         Message::PinToggle {
             path,
@@ -1716,8 +2160,14 @@ fn render(ctrl: &Rc<Controller>) {
     }
 
     // Live status pill
+    let active_auth_required = st
+        .active_account_status()
+        .is_some_and(|a| a.auth_required);
+    w.auth_banner.set_revealed(active_auth_required);
     let (pill_text, pill_class) = if !st.connected {
         ("Disconnected", "pill-muted")
+    } else if active_auth_required {
+        ("Sign-in Required", "pill-conflict")
     } else if !st.conflicts.is_empty() {
         ("Attention: Conflicts", "pill-conflict")
     } else if !st.pending_deletions.is_empty() {
@@ -1736,6 +2186,13 @@ fn render(ctrl: &Rc<Controller>) {
         ("Connected", "pill-pinned")
     };
     set_pill(&w.status_pill, pill_text, pill_class);
+
+    w.global_search_btn.set_active(st.global_search);
+    w.search_entry.set_placeholder_text(Some(if st.global_search {
+        "Search entire Google Drive…"
+    } else {
+        "Filter files in current folder…"
+    }));
 
     // Sidebar badges
     update_badge(&w.activity_badge, st.transfers.len());
@@ -1831,6 +2288,7 @@ fn render_files_view(ctrl: &Rc<Controller>, st: &GuiState) {
 
     w.files_list.remove_all();
     let filtered = st.filtered_entries();
+    let show_parent_path = st.global_search && !st.search_query.trim().is_empty();
     if !st.connected {
         w.files_status.set_icon_name(Some("network-offline-symbolic"));
         w.files_status.set_title("Disconnected");
@@ -1840,7 +2298,11 @@ fn render_files_view(ctrl: &Rc<Controller>, st: &GuiState) {
     }
     if filtered.is_empty() {
         w.files_status.set_icon_name(Some("folder-symbolic"));
-        if st.entries.is_empty() {
+        if show_parent_path {
+            w.files_status.set_title("No Matching Files");
+            w.files_status
+                .set_description(Some("No items across Google Drive matched your search query."));
+        } else if st.entries.is_empty() {
             w.files_status.set_title("Folder is Empty");
             w.files_status
                 .set_description(Some("No synced items in this directory yet."));
@@ -1854,12 +2316,17 @@ fn render_files_view(ctrl: &Rc<Controller>, st: &GuiState) {
     }
 
     for node in filtered {
-        w.files_list.append(&build_file_row(ctrl, node));
+        w.files_list
+            .append(&build_file_row(ctrl, node, show_parent_path));
     }
     w.files_inner_stack.set_visible_child_name("list");
 }
 
-fn build_file_row(ctrl: &Rc<Controller>, node: &NodeSummary) -> adw::ActionRow {
+fn build_file_row(
+    ctrl: &Rc<Controller>,
+    node: &NodeSummary,
+    show_parent_path: bool,
+) -> adw::ActionRow {
     let icon_name = match node.kind {
         NodeKind::Folder | NodeKind::VirtualFolder => "folder-symbolic",
         NodeKind::GoogleDocStub => "x-office-document-symbolic",
@@ -1868,6 +2335,14 @@ fn build_file_row(ctrl: &Rc<Controller>, node: &NodeSummary) -> adw::ActionRow {
     };
 
     let mut sub_parts = Vec::new();
+    if show_parent_path {
+        let parent = node
+            .path
+            .rsplit_once('/')
+            .map(|(p, _)| if p.is_empty() { "/" } else { p })
+            .unwrap_or("/");
+        sub_parts.push(parent.to_string());
+    }
     match node.kind {
         NodeKind::Folder => sub_parts.push("Folder".to_string()),
         NodeKind::VirtualFolder => sub_parts.push("Virtual Folder".to_string()),
@@ -1901,20 +2376,44 @@ fn build_file_row(ctrl: &Rc<Controller>, node: &NodeSummary) -> adw::ActionRow {
         .build();
     row.add_suffix(&pill);
 
-    if let Some(ref url) = node.web_view_link {
+    let web_url = node
+        .web_view_link
+        .clone()
+        .or_else(|| drive_web_url(node.kind, &node.remote_id, None));
+    if let Some(target_url) = web_url {
+        let tooltip = match node.kind {
+            NodeKind::File => "Preview in Google Drive",
+            NodeKind::Folder | NodeKind::VirtualFolder => "Open Folder in Google Drive",
+            NodeKind::GoogleDocStub => "Open in Google Docs",
+            NodeKind::Shortcut => "Open in Google Drive",
+        };
         let open_btn = gtk::Button::builder()
             .icon_name("web-browser-symbolic")
-            .tooltip_text("Open in Google Drive")
+            .tooltip_text(tooltip)
             .css_classes(["flat"])
             .valign(gtk::Align::Center)
             .build();
         let c = ctrl.clone();
-        let target_url = url.clone();
         open_btn.connect_clicked(move |_| {
             handle_message(&c, Message::OpenInDrive(target_url.clone()));
         });
         row.add_suffix(&open_btn);
     }
+
+    let info_btn = gtk::Button::builder()
+        .icon_name("dialog-information-symbolic")
+        .tooltip_text("File Details")
+        .css_classes(["flat"])
+        .valign(gtk::Align::Center)
+        .build();
+    {
+        let c = ctrl.clone();
+        let node_c = node.clone();
+        info_btn.connect_clicked(move |_| {
+            handle_message(&c, Message::ShowFileDetails(node_c.clone()));
+        });
+    }
+    row.add_suffix(&info_btn);
 
     if matches!(node.kind, NodeKind::File | NodeKind::Folder) {
         let pin_btn = gtk::Button::builder()
@@ -1943,13 +2442,19 @@ fn build_file_row(ctrl: &Rc<Controller>, node: &NodeSummary) -> adw::ActionRow {
         row.add_suffix(&pin_btn);
     }
 
+    row.set_activatable(true);
     if node.kind.is_dir() {
-        row.set_activatable(true);
         row.add_suffix(&gtk::Image::from_icon_name("go-next-symbolic"));
         let c = ctrl.clone();
         let target_path = node.path.clone();
         row.connect_activated(move |_| {
             handle_message(&c, Message::NavigateDir(target_path.clone()));
+        });
+    } else {
+        let c = ctrl.clone();
+        let node_c = node.clone();
+        row.connect_activated(move |_| {
+            handle_message(&c, Message::ShowFileDetails(node_c.clone()));
         });
     }
 
@@ -2016,10 +2521,13 @@ fn render_backups_view(ctrl: &Rc<Controller>, st: &GuiState) {
         } else {
             "Pending scan".to_string()
         };
-        let sub = format!(
+        let mut sub = format!(
             "→ {} · {} file(s) · {state_text}",
             b.remote_path, b.tracked_files
         );
+        if !b.excludes.is_empty() {
+            sub.push_str(&format!(" · {} exclude(s)", b.excludes.len()));
+        }
         let row = plain_action_row(&b.local_path, &sub);
         row.add_prefix(&gtk::Image::from_icon_name("folder-symbolic"));
 
@@ -2028,6 +2536,19 @@ fn render_backups_view(ctrl: &Rc<Controller>, st: &GuiState) {
             .spacing(8)
             .valign(gtk::Align::Center)
             .build();
+        let edit_btn = gtk::Button::builder()
+            .icon_name("document-edit-symbolic")
+            .css_classes(["flat"])
+            .valign(gtk::Align::Center)
+            .tooltip_text("Edit backup folder & exclude patterns")
+            .build();
+        {
+            let c = ctrl.clone();
+            let b_c = b.clone();
+            edit_btn.connect_clicked(move |_| {
+                handle_message(&c, Message::EditBackup(b_c.clone()));
+            });
+        }
         let sw = gtk::Switch::builder()
             .active(b.enabled)
             .valign(gtk::Align::Center)
@@ -2062,6 +2583,7 @@ fn render_backups_view(ctrl: &Rc<Controller>, st: &GuiState) {
                 handle_message(&c, Message::RemoveBackup(id.clone()));
             });
         }
+        controls.append(&edit_btn);
         controls.append(&sw);
         controls.append(&rm_btn);
         row.add_suffix(&controls);
@@ -2367,6 +2889,14 @@ fn render_settings_view(st: &GuiState, w: &Widgets) {
     let has_account = st.active_account_status().is_some();
     w.mount_open_btn.set_sensitive(has_account);
     w.mount_move_btn.set_sensitive(has_account);
+    w.sign_out_btn.set_sensitive(has_account);
+    w.confirm_deletions_row.set_sensitive(has_account);
+    w.shared_drives_row.set_sensitive(has_account);
+    w.shared_with_me_row.set_sensitive(has_account);
+    w.poll_interval_spin.set_sensitive(has_account);
+    w.max_upload_spin.set_sensitive(has_account);
+    w.max_download_spin.set_sensitive(has_account);
+    w.apply_sync_btn.set_sensitive(has_account);
 
     if let Some(acc) = st.active_account_status() {
         w.account_email_row.set_subtitle(if acc.email.is_empty() {
@@ -2375,7 +2905,9 @@ fn render_settings_view(st: &GuiState, w: &Widgets) {
             acc.email.as_str()
         });
         w.account_mount_row.set_subtitle(&acc.mount_point);
-        let status_desc = if acc.paused {
+        let status_desc = if acc.auth_required {
+            "Session expired — sign in again"
+        } else if acc.paused {
             "Paused"
         } else if !acc.online {
             "Offline"
@@ -2394,6 +2926,13 @@ fn render_settings_view(st: &GuiState, w: &Widgets) {
             None => format!("{} used", format_bytes(acc.quota_usage)),
         };
         w.account_quota_row.set_subtitle(&quota_desc);
+        w.confirm_deletions_row.set_active(acc.confirm_deletions);
+        w.shared_drives_row.set_active(acc.include_shared_drives);
+        w.shared_with_me_row.set_active(acc.include_shared_with_me);
+        w.poll_interval_spin
+            .set_value(st.poll_interval_secs.clamp(5, 3600) as f64);
+        w.max_upload_spin.set_value(st.max_upload_kbps as f64);
+        w.max_download_spin.set_value(st.max_download_kbps as f64);
     } else {
         w.account_email_row.set_subtitle("—");
         w.account_mount_row.set_subtitle("—");
@@ -2479,6 +3018,300 @@ fn preview_local_changes(path: &str) -> (String, String) {
         }
         Err(_) => (size_str.clone(), format!("Binary file ({size_str})")),
     }
+}
+
+fn show_file_details_dialog(ctrl: &Rc<Controller>, node: &NodeSummary) {
+    let dialog = adw::Dialog::builder()
+        .title(&node.name)
+        .content_width(480)
+        .content_height(520)
+        .build();
+
+    let header = adw::HeaderBar::new();
+    let group = adw::PreferencesGroup::builder().title("File Details").build();
+
+    let kind_label = match node.kind {
+        NodeKind::Folder => "Folder",
+        NodeKind::VirtualFolder => "Virtual Folder",
+        NodeKind::GoogleDocStub => "Google Doc",
+        NodeKind::Shortcut => "Shortcut",
+        NodeKind::File => "File",
+    };
+    let state_label = match node.local_state {
+        LocalState::Pinned => "Pinned Offline",
+        LocalState::Cached => "Cached",
+        LocalState::CloudOnly => "Cloud Only",
+        LocalState::Dirty => "Dirty (Pending Upload)",
+        LocalState::Syncing => "Syncing",
+        LocalState::Conflict => "Conflict",
+    };
+    let size_text = if node.kind.is_dir() {
+        "—".to_string()
+    } else {
+        format_bytes(node.size)
+    };
+    let cached_text = if node.kind == NodeKind::File && node.size > 0 {
+        let pct = ((node.cached_bytes as f64 / node.size as f64) * 100.0).clamp(0.0, 100.0);
+        format!("{} ({pct:.0}%)", format_bytes(node.cached_bytes))
+    } else {
+        format_bytes(node.cached_bytes)
+    };
+    let modified_text = if node.mtime > 0 {
+        format_relative_time(node.mtime, Utc::now().timestamp())
+    } else {
+        "—".to_string()
+    };
+
+    group.add(&plain_action_row("Path", &node.path));
+    group.add(&plain_action_row("Kind", kind_label));
+    group.add(&plain_action_row("Size", &size_text));
+    group.add(&plain_action_row("Cached Locally", &cached_text));
+    group.add(&plain_action_row("Local State", state_label));
+    group.add(&plain_action_row(
+        "Permissions",
+        if node.read_only { "Read-only" } else { "Read / Write" },
+    ));
+    group.add(&plain_action_row("Modified", &modified_text));
+    group.add(&plain_action_row("Remote ID", &node.remote_id));
+    group.add(&plain_action_row(
+        "Revision",
+        node.revision_id.as_deref().unwrap_or("—"),
+    ));
+    group.add(&plain_action_row(
+        "MD5 Checksum",
+        node.md5.as_deref().unwrap_or("—"),
+    ));
+
+    let page = adw::PreferencesPage::new();
+    page.add(&group);
+
+    let scroll = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .vexpand(true)
+        .child(&page)
+        .build();
+
+    let toolbar = adw::ToolbarView::new();
+    toolbar.add_top_bar(&header);
+    toolbar.set_content(Some(&scroll));
+
+    let web_url = node
+        .web_view_link
+        .clone()
+        .or_else(|| drive_web_url(node.kind, &node.remote_id, None));
+    if let Some(url) = web_url {
+        let btn_box = gtk::Box::builder()
+            .orientation(gtk::Orientation::Horizontal)
+            .spacing(8)
+            .halign(gtk::Align::End)
+            .margin_start(16)
+            .margin_end(16)
+            .margin_top(8)
+            .margin_bottom(14)
+            .build();
+        let copy_btn = gtk::Button::builder()
+            .label("Copy Drive Link")
+            .css_classes(["pill"])
+            .build();
+        {
+            let c = ctrl.clone();
+            let u = url.clone();
+            copy_btn.connect_clicked(move |_| {
+                handle_message(&c, Message::CopyDriveLink(u.clone()));
+            });
+        }
+        let open_btn = gtk::Button::builder()
+            .label("Open in Drive Web")
+            .css_classes(["suggested-action", "pill"])
+            .build();
+        {
+            let c = ctrl.clone();
+            open_btn.connect_clicked(move |_| {
+                handle_message(&c, Message::OpenInDrive(url.clone()));
+            });
+        }
+        btn_box.append(&copy_btn);
+        btn_box.append(&open_btn);
+        toolbar.add_bottom_bar(&btn_box);
+    }
+
+    dialog.set_child(Some(&toolbar));
+    dialog.present(Some(&ctrl.window));
+}
+
+fn show_edit_backup_dialog(ctrl: &Rc<Controller>, backup: &BackupFolderStatus) {
+    let dialog = adw::Dialog::builder()
+        .title("Edit Backup Folder")
+        .content_width(480)
+        .content_height(440)
+        .build();
+
+    let header = adw::HeaderBar::new();
+    let group = adw::PreferencesGroup::builder()
+        .title("Backup Settings")
+        .description("Changes reload the inotify watcher and apply on the next scan.")
+        .build();
+    group.add(&plain_action_row("Local Folder", &backup.local_path));
+
+    let remote_row = adw::EntryRow::builder()
+        .title("Remote Drive Path")
+        .build();
+    remote_row.set_text(&backup.remote_path);
+
+    let mirror_row = adw::SwitchRow::builder()
+        .title("Mirror Local Deletions")
+        .subtitle("Route deleted local files into the Deletions queue")
+        .active(backup.mirror_deletions)
+        .build();
+
+    let excludes_row = adw::EntryRow::builder()
+        .title("Exclude Patterns (comma-separated)")
+        .build();
+    excludes_row.set_text(&backup.excludes.join(", "));
+
+    group.add(&remote_row);
+    group.add(&mirror_row);
+    group.add(&excludes_row);
+
+    let page = adw::PreferencesPage::new();
+    page.add(&group);
+
+    let btn_box = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .halign(gtk::Align::End)
+        .margin_start(16)
+        .margin_end(16)
+        .margin_top(8)
+        .margin_bottom(14)
+        .build();
+    let save_btn = gtk::Button::builder()
+        .label("Save")
+        .css_classes(["suggested-action", "pill"])
+        .build();
+    {
+        let c = ctrl.clone();
+        let dlg = dialog.clone();
+        let id = backup.id.clone();
+        save_btn.connect_clicked(move |_| {
+            let remote_path = remote_row.text().trim().to_string();
+            let mirror_deletions = mirror_row.is_active();
+            let excludes: Vec<String> = excludes_row
+                .text()
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            dlg.close();
+            handle_message(
+                &c,
+                Message::SaveBackupEdit {
+                    backup_id: id.clone(),
+                    remote_path,
+                    mirror_deletions,
+                    excludes,
+                },
+            );
+        });
+    }
+    btn_box.append(&save_btn);
+
+    let toolbar = adw::ToolbarView::new();
+    toolbar.add_top_bar(&header);
+    toolbar.set_content(Some(&page));
+    toolbar.add_bottom_bar(&btn_box);
+    dialog.set_child(Some(&toolbar));
+    dialog.present(Some(&ctrl.window));
+}
+
+fn reauthenticate_active_account(ctrl: &Rc<Controller>) {
+    let Some(account_id) = ctrl.state.borrow().selected_account.clone() else {
+        show_connect_account_dialog(ctrl);
+        return;
+    };
+    let cfg_path = ctrl.config_path.clone();
+    let cfg_check = Config::load_or_default(&cfg_path).ok();
+    let acc_cfg = cfg_check
+        .as_ref()
+        .and_then(|c| c.accounts.iter().find(|a| a.id == account_id))
+        .cloned();
+    let Some(acc_cfg) = acc_cfg else {
+        show_toast(ctrl, "Account config not found — connect account again");
+        show_connect_account_dialog(ctrl);
+        return;
+    };
+    if acc_cfg.oauth_client_id.trim().is_empty() {
+        show_toast(ctrl, "Missing OAuth Client ID — connect account again");
+        show_connect_account_dialog(ctrl);
+        return;
+    }
+
+    show_toast(ctrl, "Opening browser to sign in again…");
+    let sock = ctrl.state.borrow().socket_path.clone();
+    let tx = ctrl.tx.clone();
+    ctrl.rt.spawn(async move {
+        let res: Result<String, String> = async {
+            let cfg = Config::load_or_default(&cfg_path).map_err(|e| e.to_string())?;
+            let creds: Arc<dyn CredentialStore> = if acc_cfg.use_file_keyring {
+                Arc::new(FileCredentialStore::new(cfg.keyring_dir()))
+            } else {
+                Arc::new(KeyringCredentialStore::new())
+            };
+            let http = build_http_client_for_url(&acc_cfg.oauth_base_url)
+                .map_err(|e| e.to_string())?;
+            run_pkce_loopback_login_with_options(
+                &http,
+                &acc_cfg.oauth_base_url,
+                None,
+                &acc_cfg.oauth_client_id,
+                acc_cfg.oauth_client_secret.as_deref(),
+                &acc_cfg.id,
+                creds.as_ref(),
+                true,
+                DEFAULT_OAUTH_TIMEOUT,
+                None,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            let client = IpcClient::new(sock);
+            let _ = client.reload_config().await;
+            let _ = client.sync_now(Some(acc_cfg.id.clone())).await;
+            Ok(format!("Signed in again as '{}'", acc_cfg.id))
+        }
+        .await;
+        let _ = tx.send(Message::ActionDone(res)).await;
+    });
+}
+
+fn sign_out_active_account(ctrl: &Rc<Controller>) {
+    let Some(account_id) = ctrl.state.borrow().selected_account.clone() else {
+        return;
+    };
+    let cfg_path = ctrl.config_path.clone();
+    let sock = ctrl.state.borrow().socket_path.clone();
+    let tx = ctrl.tx.clone();
+    ctrl.rt.spawn(async move {
+        let res: Result<String, String> = async {
+            let mut cfg = Config::load_or_default(&cfg_path).map_err(|e| e.to_string())?;
+            let use_file = cfg
+                .accounts
+                .iter()
+                .find(|a| a.id == account_id)
+                .map(|a| a.use_file_keyring)
+                .unwrap_or(false);
+            let creds: Arc<dyn CredentialStore> = if use_file {
+                Arc::new(FileCredentialStore::new(cfg.keyring_dir()))
+            } else {
+                Arc::new(KeyringCredentialStore::new())
+            };
+            let _ = creds.delete_tokens(&account_id).await;
+            cfg.accounts.retain(|a| a.id != account_id);
+            cfg.save(&cfg_path).map_err(|e| e.to_string())?;
+            let _ = IpcClient::new(sock).reload_config().await;
+            Ok(format!("Signed out of account '{account_id}'"))
+        }
+        .await;
+        let _ = tx.send(Message::ActionDone(res)).await;
+    });
 }
 
 fn show_connect_account_dialog(ctrl: &Rc<Controller>) {

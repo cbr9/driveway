@@ -4,6 +4,7 @@ use ksni::menu::{MenuItem, StandardItem};
 use ksni::{Icon, Status, ToolTip, Tray, TrayMethods};
 use tracing::warn;
 
+use driveway_core::mime::MY_DRIVE_WEB_URL;
 use driveway_ipc::IpcClient;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,7 +43,7 @@ impl TrayBadge {
             Self::Idle => "Idle — up to date",
             Self::Syncing => "Syncing…",
             Self::Offline => "Offline",
-            Self::Conflict => "Attention: conflicts or pending deletions",
+            Self::Conflict => "Attention: conflicts, deletions, or sign-in required",
             Self::Paused => "Paused",
         }
     }
@@ -250,6 +251,34 @@ impl Tray for DriveTray {
             );
         }
 
+        items.push(
+            StandardItem {
+                label: "Open My Drive on Web".into(),
+                activate: Box::new(|_| {
+                    let _ = std::process::Command::new("xdg-open")
+                        .arg(MY_DRIVE_WEB_URL)
+                        .spawn();
+                }),
+                ..Default::default()
+            }
+            .into(),
+        );
+
+        let sock_backup = self.socket_path.clone();
+        items.push(
+            StandardItem {
+                label: "Back Up Folders Now".into(),
+                activate: Box::new(move |_| {
+                    let s = sock_backup.clone();
+                    tokio::spawn(async move {
+                        let _ = IpcClient::new(s).run_backups_now(None).await;
+                    });
+                }),
+                ..Default::default()
+            }
+            .into(),
+        );
+
         let sock_sync = self.socket_path.clone();
         items.push(
             StandardItem {
@@ -374,6 +403,6 @@ mod tests {
         tray.update_from_status(false, true, true, 2, Some(PathBuf::from("/tmp/mnt")));
         assert_eq!(tray.badge, TrayBadge::Conflict);
         assert_eq!(tray.status(), Status::NeedsAttention);
-        assert!(tray.menu().len() >= 6);
+        assert!(tray.menu().len() >= 8);
     }
 }
