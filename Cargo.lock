@@ -517,7 +517,7 @@ dependencies = [
 
 [[package]]
 name = "driveway-cache"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "chrono",
@@ -534,7 +534,7 @@ dependencies = [
 
 [[package]]
 name = "driveway-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "clap",
@@ -543,6 +543,7 @@ dependencies = [
  "driveway-gdrive",
  "driveway-ipc",
  "driveway-mock-gdrive",
+ "driveway-store",
  "serde_json",
  "tempfile",
  "tokio",
@@ -551,7 +552,7 @@ dependencies = [
 
 [[package]]
 name = "driveway-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "bytes",
@@ -567,7 +568,7 @@ dependencies = [
 
 [[package]]
 name = "driveway-daemon"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "chrono",
@@ -596,7 +597,7 @@ dependencies = [
 
 [[package]]
 name = "driveway-gdrive"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -619,7 +620,7 @@ dependencies = [
 
 [[package]]
 name = "driveway-gui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-channel",
  "async-trait",
@@ -643,7 +644,7 @@ dependencies = [
 
 [[package]]
 name = "driveway-ipc"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "async-trait",
  "driveway-core",
@@ -657,7 +658,7 @@ dependencies = [
 
 [[package]]
 name = "driveway-mock-gdrive"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "axum",
  "bytes",
@@ -672,7 +673,7 @@ dependencies = [
 
 [[package]]
 name = "driveway-store"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "driveway-core",
@@ -685,7 +686,7 @@ dependencies = [
 
 [[package]]
 name = "driveway-sync"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "chrono",
@@ -708,7 +709,7 @@ dependencies = [
 
 [[package]]
 name = "driveway-vfs"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "chrono",
