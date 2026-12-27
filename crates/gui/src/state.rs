@@ -1,14 +1,47 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
 
 use drivevfs_core::model::{ConflictRecord, ConflictResolution, LocalState, TransferStatus};
-use drivevfs_ipc::{AccountStatus, CacheStatsReport, NodeSummary, PruneResult};
+use drivevfs_ipc::{AccountStatus, CacheStatsReport, IpcEvent, NodeSummary, PruneResult};
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ThemePreference {
     #[default]
     System,
     Light,
     Dark,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuiPrefs {
+    #[serde(default)]
+    pub theme: ThemePreference,
+}
+
+impl GuiPrefs {
+    pub fn default_path() -> PathBuf {
+        dirs::config_dir()
+            .unwrap_or_else(|| PathBuf::from(".config"))
+            .join("drivevfs")
+            .join("gui.json")
+    }
+
+    pub fn load_from(path: &Path) -> Self {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save_to(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let body = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
+        std::fs::write(path, body).map_err(|e| e.to_string())
+    }
 }
 
 impl ThemePreference {
@@ -144,6 +177,9 @@ pub enum Message {
     ClearSearch,
     SetFileFilter(FileFilter),
     OpenMountFolder,
+    OpenInDrive(String),
+    ShowConnectAccountDialog,
+    IpcEventReceived(IpcEvent),
     ActionDone(Result<String, String>),
     Pruned(Result<PruneResult, String>),
     Tick,
@@ -199,6 +235,18 @@ impl GuiState {
             .iter()
             .find(|a| sel == Some(a.account_id.as_str()))
             .or_else(|| self.accounts.first())
+    }
+
+    fn active_account_mut(&mut self) -> Option<&mut AccountStatus> {
+        let sel = self.selected_account.clone();
+        if let Some(pos) = self
+            .accounts
+            .iter()
+            .position(|a| sel.as_deref() == Some(a.account_id.as_str()))
+        {
+            return self.accounts.get_mut(pos);
+        }
+        self.accounts.first_mut()
     }
 
     pub fn active_cache_stats(&self) -> Option<&CacheStatsReport> {
@@ -331,6 +379,53 @@ impl GuiState {
             }
             Message::HighMbChanged(v) => self.high_mb_input = v.clone(),
             Message::LowMbChanged(v) => self.low_mb_input = v.clone(),
+            Message::IpcEventReceived(ev) => match ev {
+                IpcEvent::StatusChanged {
+                    account_id,
+                    online,
+                    paused,
+                    syncing,
+                } => {
+                    self.connected = true;
+                    if let Some(acc) = self.accounts.iter_mut().find(|a| a.account_id == *account_id)
+                    {
+                        acc.online = *online;
+                        acc.paused = *paused;
+                        acc.syncing = *syncing;
+                    }
+                }
+                IpcEvent::TransferUpdated(tr) => {
+                    if let Some(existing) = self.transfers.iter_mut().find(|t| t.id == tr.id) {
+                        *existing = tr.clone();
+                    } else {
+                        self.transfers.push(tr.clone());
+                        self.transfers.sort_by(|a, b| a.id.cmp(&b.id));
+                    }
+                }
+                IpcEvent::TransferRemoved { id } => {
+                    self.transfers.retain(|t| t.id != *id);
+                }
+                IpcEvent::ConflictDetected(c) => {
+                    if let Some(existing) = self.conflicts.iter_mut().find(|x| x.id == c.id) {
+                        *existing = c.clone();
+                    } else {
+                        self.conflicts.push(c.clone());
+                        if let Some(acc) = self.active_account_mut() {
+                            acc.open_conflicts = acc.open_conflicts.saturating_add(1);
+                        }
+                    }
+                }
+                IpcEvent::ConflictResolved { conflict_id, .. } => {
+                    let before = self.conflicts.len();
+                    self.conflicts.retain(|c| c.id != *conflict_id);
+                    if self.conflicts.len() < before {
+                        if let Some(acc) = self.active_account_mut() {
+                            acc.open_conflicts = acc.open_conflicts.saturating_sub(1);
+                        }
+                    }
+                }
+                IpcEvent::AccountsChanged => {}
+            },
             Message::ActionDone(Ok(text)) => {
                 self.status_banner = text.clone();
                 self.banner_is_error = false;
@@ -489,5 +584,90 @@ mod tests {
         });
         assert_eq!(st.high_mb_input, "10240");
         assert_eq!(st.low_mb_input, "8192");
+    }
+
+    #[test]
+    fn gui_prefs_roundtrip_and_live_ipc_events() {
+        use drivevfs_core::model::{ConflictStatus, TransferDirection, TransferState};
+
+        let dir = tempfile::tempdir().unwrap();
+        let prefs_path = dir.path().join("gui.json");
+        let prefs = GuiPrefs {
+            theme: ThemePreference::Dark,
+        };
+        prefs.save_to(&prefs_path).unwrap();
+        assert_eq!(GuiPrefs::load_from(&prefs_path), prefs);
+
+        let mut st = GuiState::new(PathBuf::from("/tmp/d.sock"));
+        st.apply_pure(&Message::StatusLoaded(Ok(vec![AccountStatus {
+            account_id: "personal".into(),
+            email: "me@example.com".into(),
+            mount_point: "/home/me/GoogleDrive".into(),
+            online: true,
+            paused: false,
+            syncing: false,
+            last_sync_at: None,
+            last_error: None,
+            quota_limit: Some(1000),
+            quota_usage: 100,
+            pending_uploads: 0,
+            open_conflicts: 0,
+            cached_bytes: 0,
+        }])));
+
+        st.apply_pure(&Message::IpcEventReceived(IpcEvent::StatusChanged {
+            account_id: "personal".into(),
+            online: true,
+            paused: true,
+            syncing: true,
+        }));
+        let acc = st.active_account_status().unwrap();
+        assert!(acc.paused && acc.syncing);
+
+        st.apply_pure(&Message::IpcEventReceived(IpcEvent::TransferUpdated(
+            TransferStatus {
+                id: "t1".into(),
+                account_id: "personal".into(),
+                inode: 42,
+                path: "/a.bin".into(),
+                direction: TransferDirection::Upload,
+                state: TransferState::Active,
+                bytes_done: 50,
+                bytes_total: 100,
+                attempts: 1,
+                error: None,
+                updated_at: 1,
+            },
+        )));
+        assert_eq!(st.transfers.len(), 1);
+        st.apply_pure(&Message::IpcEventReceived(IpcEvent::TransferRemoved {
+            id: "t1".into(),
+        }));
+        assert!(st.transfers.is_empty());
+
+        st.apply_pure(&Message::IpcEventReceived(IpcEvent::ConflictDetected(
+            ConflictRecord {
+                id: 7,
+                inode: 42,
+                remote_id: "r".into(),
+                local_path: "/doc.md".into(),
+                local_md5: None,
+                remote_md5: None,
+                base_revision_id: None,
+                remote_revision_id: None,
+                staging_path: "/tmp/x".into(),
+                status: ConflictStatus::Open,
+                detected_at: 1,
+            },
+        )));
+        assert_eq!(st.conflicts.len(), 1);
+        assert_eq!(st.active_account_status().unwrap().open_conflicts, 1);
+
+        st.apply_pure(&Message::IpcEventReceived(IpcEvent::ConflictResolved {
+            conflict_id: 7,
+            status: ConflictStatus::ResolvedKeepLocal,
+        }));
+        assert!(st.conflicts.is_empty());
+        assert_eq!(st.active_account_status().unwrap().open_conflicts, 0);
     }
 }

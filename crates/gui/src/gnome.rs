@@ -5,17 +5,26 @@ use std::sync::Arc;
 
 use adw::prelude::*;
 use chrono::Utc;
+use drivevfs_core::config::{
+    AccountConfig, Config, DEFAULT_API_BASE_URL, DEFAULT_OAUTH_BASE_URL,
+};
+use drivevfs_core::credentials::{CredentialStore, FileCredentialStore};
 use drivevfs_core::model::{
     ConflictResolution, LocalState, NodeKind, TransferDirection, TransferState,
 };
-use drivevfs_ipc::{IpcClient, NodeSummary};
+use drivevfs_gdrive::{
+    build_http_client_for_url, run_pkce_loopback_login_with_options, KeyringCredentialStore,
+    DEFAULT_OAUTH_TIMEOUT,
+};
+use drivevfs_ipc::{IpcClient, IpcEvent, NodeSummary};
 use gtk::gdk;
 use gtk::glib;
 use gtk4 as gtk;
 use libadwaita as adw;
 
 use crate::format::{format_bytes, format_relative_time, path_breadcrumbs};
-use crate::state::{FileFilter, GuiState, Message, Tab, ThemePreference};
+use crate::state::{FileFilter, GuiPrefs, GuiState, Message, Tab, ThemePreference};
+use crate::tray::TrayCommand;
 
 const APP_ID: &str = "dev.drivevfs.Gui";
 
@@ -60,6 +69,10 @@ const CUSTOM_CSS: &str = r#"
 .quota-caption {
     font-size: 0.8em;
     opacity: 0.72;
+}
+.conflict-preview {
+    font-size: 0.86em;
+    opacity: 0.88;
 }
 "#;
 
@@ -107,28 +120,82 @@ struct Widgets {
     low_spin: adw::SpinRow,
 }
 
+struct UiOptions {
+    config_path: PathBuf,
+    initial_theme: ThemePreference,
+    persist_prefs: bool,
+    send_notifications: bool,
+}
+
 struct Controller {
+    app: adw::Application,
+    window: adw::ApplicationWindow,
     state: RefCell<GuiState>,
     widgets: Widgets,
     rt: Arc<tokio::runtime::Runtime>,
     tx: async_channel::Sender<Message>,
     suppress: Cell<bool>,
     account_ids: RefCell<Vec<String>>,
+    config_path: PathBuf,
+    persist_prefs: bool,
+    send_notifications: bool,
 }
 
-pub fn run(socket_path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
+pub fn run(
+    socket_path: PathBuf,
+    config_path: PathBuf,
+    tray_rx: Option<async_channel::Receiver<TrayCommand>>,
+) -> Result<(), Box<dyn std::error::Error>> {
     let rt = Arc::new(tokio::runtime::Runtime::new()?);
     let app = adw::Application::builder().application_id(APP_ID).build();
+    let prefs = GuiPrefs::load_from(&GuiPrefs::default_path());
+    let tray_rx_slot: Rc<RefCell<Option<async_channel::Receiver<TrayCommand>>>> =
+        Rc::new(RefCell::new(tray_rx));
 
     let sock_for_activate = socket_path;
+    let cfg_for_activate = config_path;
     let rt_for_activate = rt;
+    let initial_theme = prefs.theme;
     app.connect_activate(move |app| {
         if let Some(win) = app.active_window() {
+            win.set_visible(true);
             win.present();
             return;
         }
         load_css();
-        build_ui(app, sock_for_activate.clone(), rt_for_activate.clone());
+        let (window, _ctrl) = build_ui(
+            app,
+            sock_for_activate.clone(),
+            rt_for_activate.clone(),
+            UiOptions {
+                config_path: cfg_for_activate.clone(),
+                initial_theme,
+                persist_prefs: true,
+                send_notifications: true,
+            },
+        );
+        if let Some(rx) = tray_rx_slot.borrow_mut().take() {
+            window.connect_close_request(|w| {
+                w.set_visible(false);
+                glib::Propagation::Stop
+            });
+            let win_handle = window.clone();
+            let app_handle = app.clone();
+            glib::spawn_future_local(async move {
+                while let Ok(cmd) = rx.recv().await {
+                    match cmd {
+                        TrayCommand::ShowWindow => {
+                            win_handle.set_visible(true);
+                            win_handle.present();
+                        }
+                        TrayCommand::Quit => {
+                            app_handle.quit();
+                            break;
+                        }
+                    }
+                }
+            });
+        }
     });
 
     // Pass empty argv so clap flags (--socket, --config, --no-tray) are not rejected by GApplication.
@@ -167,7 +234,17 @@ pub fn capture_screenshots(
             return;
         };
         load_css();
-        let (window, ctrl) = build_ui(app, socket_path.clone(), rt.clone());
+        let (window, ctrl) = build_ui(
+            app,
+            socket_path.clone(),
+            rt.clone(),
+            UiOptions {
+                config_path: socket_path.with_extension("toml"),
+                initial_theme: ThemePreference::Dark,
+                persist_prefs: false,
+                send_notifications: false,
+            },
+        );
         ctrl.widgets
             .stack
             .set_transition_type(gtk::StackTransitionType::None);
@@ -254,6 +331,7 @@ fn build_ui(
     app: &adw::Application,
     socket_path: PathBuf,
     rt: Arc<tokio::runtime::Runtime>,
+    opts: UiOptions,
 ) -> (adw::ApplicationWindow, Rc<Controller>) {
     let (tx, rx) = async_channel::unbounded::<Message>();
 
@@ -268,6 +346,18 @@ fn build_ui(
         .hexpand(true)
         .visible(false)
         .build();
+    let add_account_btn = gtk::Button::builder()
+        .icon_name("list-add-symbolic")
+        .tooltip_text("Connect Google Account")
+        .valign(gtk::Align::Center)
+        .build();
+    let account_footer = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(6)
+        .margin_top(6)
+        .build();
+    account_footer.append(&account_dropdown);
+    account_footer.append(&add_account_btn);
 
     let status_pill = gtk::Label::builder()
         .label("Connecting…")
@@ -319,11 +409,11 @@ fn build_ui(
         .margin_top(8)
         .margin_bottom(12)
         .build();
-    sidebar_body.append(&account_dropdown);
     sidebar_body.append(&status_pill);
     sidebar_body.append(&sidebar_list);
     sidebar_body.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
     sidebar_body.append(&quota_box);
+    sidebar_body.append(&account_footer);
 
     let sidebar_toolbar = adw::ToolbarView::new();
     sidebar_toolbar.add_top_bar(&sidebar_header);
@@ -545,10 +635,20 @@ fn build_ui(
     account_mount_row.add_suffix(&mount_open_btn);
     let account_status_row = plain_action_row("Sync Status", "Offline");
     let account_quota_row = plain_action_row("Google Drive Storage", "—");
+    let add_account_row = adw::ActionRow::builder()
+        .title("Add Google Account…")
+        .subtitle("Connect another account via OAuth2 PKCE")
+        .build();
+    let add_account_settings_btn = gtk::Button::builder()
+        .label("Connect")
+        .valign(gtk::Align::Center)
+        .build();
+    add_account_row.add_suffix(&add_account_settings_btn);
     account_group.add(&account_email_row);
     account_group.add(&account_mount_row);
     account_group.add(&account_status_row);
     account_group.add(&account_quota_row);
+    account_group.add(&add_account_row);
     settings_page.add(&account_group);
 
     let cache_group = adw::PreferencesGroup::builder()
@@ -566,7 +666,7 @@ fn build_ui(
 
     let preset_row = adw::ActionRow::builder()
         .title("Quick Limits")
-        .subtitle("Apply high / low cache watermarks")
+        .subtitle("High / low watermarks")
         .build();
     let preset_box = gtk::Box::builder()
         .orientation(gtk::Orientation::Horizontal)
@@ -665,8 +765,13 @@ fn build_ui(
         sidebar_list.select_row(Some(&first_row));
     }
 
+    let mut init_state = GuiState::new(socket_path.clone());
+    init_state.theme_mode = opts.initial_theme;
+
     let ctrl = Rc::new(Controller {
-        state: RefCell::new(GuiState::new(socket_path)),
+        app: app.clone(),
+        window: window.clone(),
+        state: RefCell::new(init_state),
         widgets: Widgets {
             toast_overlay,
             content_title,
@@ -706,10 +811,13 @@ fn build_ui(
             high_spin,
             low_spin,
         },
-        rt,
-        tx,
+        rt: rt.clone(),
+        tx: tx.clone(),
         suppress: Cell::new(false),
         account_ids: RefCell::new(Vec::new()),
+        config_path: opts.config_path,
+        persist_prefs: opts.persist_prefs,
+        send_notifications: opts.send_notifications,
     });
 
     // --- Wire signals ---
@@ -834,6 +942,77 @@ fn build_ui(
             handle_message(&c, Message::PruneCache);
         });
     }
+    {
+        let c = ctrl.clone();
+        add_account_btn.connect_clicked(move |_| {
+            handle_message(&c, Message::ShowConnectAccountDialog);
+        });
+    }
+    {
+        let c = ctrl.clone();
+        add_account_settings_btn.connect_clicked(move |_| {
+            handle_message(&c, Message::ShowConnectAccountDialog);
+        });
+    }
+
+    // Keyboard shortcuts: Ctrl+F search, Alt+Left parent dir, Ctrl+R / F5 sync.
+    {
+        let key_ctrl = gtk::EventControllerKey::new();
+        let c = ctrl.clone();
+        let se = search_entry.clone();
+        key_ctrl.connect_key_pressed(move |_, key, _, mods| {
+            let has_ctrl = mods.contains(gdk::ModifierType::CONTROL_MASK);
+            let has_alt = mods.contains(gdk::ModifierType::ALT_MASK);
+            if has_ctrl && (key == gdk::Key::f || key == gdk::Key::F) {
+                if c.state.borrow().tab == Tab::Files {
+                    let next = !c.widgets.search_bar.is_search_mode();
+                    c.widgets.search_bar.set_search_mode(next);
+                    if next {
+                        se.grab_focus();
+                    }
+                    return glib::Propagation::Stop;
+                }
+            } else if has_alt && key == gdk::Key::Left {
+                if c.state.borrow().tab == Tab::Files {
+                    handle_message(&c, Message::NavigateUp);
+                    return glib::Propagation::Stop;
+                }
+            } else if (has_ctrl && (key == gdk::Key::r || key == gdk::Key::R))
+                || key == gdk::Key::F5
+            {
+                handle_message(&c, Message::SyncNow);
+                return glib::Propagation::Stop;
+            }
+            glib::Propagation::Proceed
+        });
+        window.add_controller(key_ctrl);
+    }
+
+    // Persistent IPC push event subscription (with reconnect backoff).
+    {
+        let ev_sock = socket_path;
+        let ev_tx = tx;
+        rt.spawn(async move {
+            let client = IpcClient::new(ev_sock);
+            loop {
+                match client.subscribe_events().await {
+                    Ok(mut events) => {
+                        let _ = ev_tx.send(Message::RefreshAll).await;
+                        while let Some(ev) = events.recv().await {
+                            if ev_tx.send(Message::IpcEventReceived(ev)).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                        continue;
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            }
+        });
+    }
 
     // Consume IPC results sent from the Tokio runtime on the GTK main loop.
     let c_loop = ctrl.clone();
@@ -843,14 +1022,14 @@ fn build_ui(
         }
     });
 
-    // Periodic 2-second status/data refresh.
+    // Lightweight 30-second fallback refresh for quota and cache statistics.
     let c_tick = ctrl.clone();
-    glib::timeout_add_seconds_local(2, move || {
+    glib::timeout_add_seconds_local(30, move || {
         handle_message(&c_tick, Message::Tick);
         glib::ControlFlow::Continue
     });
 
-    apply_color_scheme(ThemePreference::System);
+    apply_color_scheme(opts.initial_theme);
     render(&ctrl);
     refresh_all(&ctrl);
     window.present();
@@ -969,7 +1148,32 @@ fn handle_message(ctrl: &Rc<Controller>, msg: Message) {
         Message::SelectAccount(_) | Message::NavigateDir(_) | Message::NavigateUp => {
             refresh_dir(ctrl);
         }
-        Message::SetTheme(pref) => apply_color_scheme(pref),
+        Message::SetTheme(pref) => {
+            apply_color_scheme(pref);
+            if ctrl.persist_prefs {
+                let _ = (GuiPrefs { theme: pref }).save_to(&GuiPrefs::default_path());
+            }
+        }
+        Message::OpenInDrive(url) => match std::process::Command::new("xdg-open").arg(&url).spawn()
+        {
+            Ok(_) => show_toast(ctrl, "Opened in Google Drive"),
+            Err(e) => show_toast(ctrl, &format!("Could not open browser: {e}")),
+        },
+        Message::ShowConnectAccountDialog => show_connect_account_dialog(ctrl),
+        Message::IpcEventReceived(ev) => match ev {
+            IpcEvent::ConflictDetected(rec) => {
+                if ctrl.send_notifications {
+                    let notif = gtk::gio::Notification::new("Sync Conflict Detected");
+                    notif.set_body(Some(&rec.local_path));
+                    ctrl.app
+                        .send_notification(Some(&format!("conflict-{}", rec.id)), &notif);
+                }
+            }
+            IpcEvent::AccountsChanged | IpcEvent::ConflictResolved { .. } => refresh_all(ctrl),
+            IpcEvent::StatusChanged { .. }
+            | IpcEvent::TransferUpdated(_)
+            | IpcEvent::TransferRemoved { .. } => {}
+        },
         Message::PinToggle {
             path,
             pin,
@@ -1350,6 +1554,21 @@ fn build_file_row(ctrl: &Rc<Controller>, node: &NodeSummary) -> adw::ActionRow {
         .build();
     row.add_suffix(&pill);
 
+    if let Some(ref url) = node.web_view_link {
+        let open_btn = gtk::Button::builder()
+            .icon_name("web-browser-symbolic")
+            .tooltip_text("Open in Google Drive")
+            .css_classes(["flat"])
+            .valign(gtk::Align::Center)
+            .build();
+        let c = ctrl.clone();
+        let target_url = url.clone();
+        open_btn.connect_clicked(move |_| {
+            handle_message(&c, Message::OpenInDrive(target_url.clone()));
+        });
+        row.add_suffix(&open_btn);
+    }
+
     if matches!(node.kind, NodeKind::File | NodeKind::Folder) {
         let pin_btn = gtk::Button::builder()
             .label(if node.pinned { "Unpin" } else { "Pin" })
@@ -1489,6 +1708,33 @@ fn render_conflicts_view(ctrl: &Rc<Controller>, st: &GuiState) {
         group.add(&plain_action_row("Local Version", &local_sub));
         group.add(&plain_action_row("Remote Version", &remote_sub));
 
+        let (prev_sub, prev_body) = preview_local_changes(&conflict.staging_path);
+        let expander = adw::ExpanderRow::builder()
+            .title("Preview Local Changes")
+            .subtitle(&prev_sub)
+            .build();
+        expander.set_use_markup(false);
+        expander.set_expanded(st.conflicts.len() == 1);
+        let prev_label = gtk::Label::builder()
+            .label(&prev_body)
+            .xalign(0.0)
+            .wrap(true)
+            .wrap_mode(gtk::pango::WrapMode::WordChar)
+            .selectable(true)
+            .margin_start(14)
+            .margin_end(14)
+            .margin_top(10)
+            .margin_bottom(10)
+            .css_classes(["monospace", "conflict-preview"])
+            .build();
+        let prev_row = gtk::ListBoxRow::builder()
+            .activatable(false)
+            .selectable(false)
+            .child(&prev_label)
+            .build();
+        expander.add_row(&prev_row);
+        group.add(&expander);
+
         let action_row = adw::ActionRow::builder()
             .title("Resolve Conflict")
             .build();
@@ -1618,4 +1864,256 @@ fn clear_box(container: &gtk::Box) {
     while let Some(child) = container.first_child() {
         container.remove(&child);
     }
+}
+
+fn preview_local_changes(path: &str) -> (String, String) {
+    let Ok(bytes) = std::fs::read(path) else {
+        return (
+            "File preview unavailable".into(),
+            "Local backup file could not be read.".into(),
+        );
+    };
+    let size_str = format_bytes(bytes.len() as u64);
+    match std::str::from_utf8(&bytes) {
+        Ok(text) => {
+            let trimmed = text.trim_end();
+            let mut snippet: String = trimmed.chars().take(400).collect();
+            if trimmed.chars().count() > 400 {
+                snippet.push('…');
+            }
+            if snippet.is_empty() {
+                (size_str, "(empty file)".into())
+            } else {
+                (size_str, snippet)
+            }
+        }
+        Err(_) => (size_str.clone(), format!("Binary file ({size_str})")),
+    }
+}
+
+fn show_connect_account_dialog(ctrl: &Rc<Controller>) {
+    let dialog = adw::Dialog::builder()
+        .title("Connect Google Account")
+        .content_width(480)
+        .content_height(520)
+        .build();
+
+    let header = adw::HeaderBar::new();
+    let existing_ids: Vec<String> = ctrl
+        .state
+        .borrow()
+        .accounts
+        .iter()
+        .map(|a| a.account_id.clone())
+        .collect();
+    let default_id = if !existing_ids.iter().any(|id| id == "personal") {
+        "personal".to_string()
+    } else {
+        (2..100)
+            .map(|n| format!("account-{n}"))
+            .find(|cand| !existing_ids.iter().any(|id| id == cand))
+            .unwrap_or_else(|| "google".into())
+    };
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let default_mount = home.join(if default_id == "personal" {
+        "GoogleDrive".to_string()
+    } else {
+        format!("GoogleDrive-{default_id}")
+    });
+
+    let id_row = adw::EntryRow::builder().title("Account ID").build();
+    id_row.set_text(&default_id);
+    let client_id_row = adw::EntryRow::builder()
+        .title("Google OAuth Client ID")
+        .build();
+    let client_secret_row = adw::PasswordEntryRow::builder()
+        .title("OAuth Client Secret (Optional)")
+        .build();
+    let mount_row = adw::EntryRow::builder().title("Mount Point").build();
+    mount_row.set_text(&default_mount.to_string_lossy());
+    let file_keyring_row = adw::SwitchRow::builder()
+        .title("Use File Keyring")
+        .subtitle("Fallback when Secret Service / KWallet is unavailable")
+        .build();
+
+    let form_group = adw::PreferencesGroup::builder()
+        .title("Google Drive OAuth (Desktop PKCE)")
+        .description("Bring your own Google Cloud Desktop OAuth Client ID.")
+        .build();
+    form_group.add(&id_row);
+    form_group.add(&client_id_row);
+    form_group.add(&client_secret_row);
+    form_group.add(&mount_row);
+    form_group.add(&file_keyring_row);
+
+    let status_group = adw::PreferencesGroup::builder()
+        .title("Authorization")
+        .visible(false)
+        .build();
+    let status_row = adw::ActionRow::builder()
+        .title("Waiting for browser sign-in…")
+        .subtitle("Complete consent in your browser window")
+        .build();
+    let spinner = gtk::Spinner::new();
+    spinner.start();
+    status_row.add_prefix(&spinner);
+    let copy_url_btn = gtk::Button::builder()
+        .label("Copy URL")
+        .valign(gtk::Align::Center)
+        .sensitive(false)
+        .build();
+    status_row.add_suffix(&copy_url_btn);
+    status_group.add(&status_row);
+
+    let auth_url_slot: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+    {
+        let slot = auth_url_slot.clone();
+        copy_url_btn.connect_clicked(move |_| {
+            if let Some(ref url) = *slot.borrow() {
+                if let Some(display) = gdk::Display::default() {
+                    display.clipboard().set_text(url);
+                }
+            }
+        });
+    }
+
+    let sign_in_btn = gtk::Button::builder()
+        .label("Sign In with Google")
+        .halign(gtk::Align::End)
+        .css_classes(["suggested-action", "pill"])
+        .build();
+
+    let page = adw::PreferencesPage::new();
+    page.add(&form_group);
+    page.add(&status_group);
+
+    let btn_box = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .halign(gtk::Align::End)
+        .margin_start(16)
+        .margin_end(16)
+        .margin_top(8)
+        .margin_bottom(16)
+        .build();
+    btn_box.append(&sign_in_btn);
+
+    let scroll = gtk::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk::PolicyType::Never)
+        .vexpand(true)
+        .child(&page)
+        .build();
+
+    let toolbar = adw::ToolbarView::new();
+    toolbar.add_top_bar(&header);
+    toolbar.set_content(Some(&scroll));
+    toolbar.add_bottom_bar(&btn_box);
+    dialog.set_child(Some(&toolbar));
+
+    let ctrl_c = ctrl.clone();
+    let dialog_c = dialog.clone();
+    sign_in_btn.connect_clicked(move |btn| {
+        let account_id = id_row.text().trim().to_string();
+        let client_id = client_id_row.text().trim().to_string();
+        let secret_text = client_secret_row.text().trim().to_string();
+        let client_secret = (!secret_text.is_empty()).then_some(secret_text);
+        let mount_point = PathBuf::from(mount_row.text().trim());
+        let use_file_keyring = file_keyring_row.is_active();
+
+        if account_id.is_empty() || client_id.is_empty() {
+            status_group.set_visible(true);
+            status_row.set_title("Missing required fields");
+            status_row.set_subtitle("Enter both Account ID and OAuth Client ID.");
+            return;
+        }
+
+        btn.set_sensitive(false);
+        status_group.set_visible(true);
+        status_row.set_title("Waiting for browser sign-in…");
+        status_row.set_subtitle("Complete Google OAuth consent in your browser.");
+
+        let cfg_path = ctrl_c.config_path.clone();
+        let sock = ctrl_c.state.borrow().socket_path.clone();
+        let (url_tx, url_rx) = tokio::sync::oneshot::channel::<String>();
+        let (done_tx, done_rx) = async_channel::bounded::<Result<String, String>>(1);
+
+        ctrl_c.rt.spawn(async move {
+            let res: Result<String, String> = async {
+                let mut cfg = Config::load_or_default(&cfg_path).map_err(|e| e.to_string())?;
+                let creds: Arc<dyn CredentialStore> = if use_file_keyring {
+                    Arc::new(FileCredentialStore::new(cfg.keyring_dir()))
+                } else {
+                    Arc::new(KeyringCredentialStore::new())
+                };
+                let http = build_http_client_for_url(DEFAULT_OAUTH_BASE_URL)
+                    .map_err(|e| e.to_string())?;
+                run_pkce_loopback_login_with_options(
+                    &http,
+                    DEFAULT_OAUTH_BASE_URL,
+                    None,
+                    &client_id,
+                    client_secret.as_deref(),
+                    &account_id,
+                    creds.as_ref(),
+                    true,
+                    DEFAULT_OAUTH_TIMEOUT,
+                    Some(url_tx),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+
+                cfg.upsert_account(AccountConfig {
+                    id: account_id.clone(),
+                    email: String::new(),
+                    mount_point,
+                    oauth_client_id: client_id,
+                    oauth_client_secret: client_secret,
+                    api_base_url: DEFAULT_API_BASE_URL.into(),
+                    oauth_base_url: DEFAULT_OAUTH_BASE_URL.into(),
+                    include_shared_drives: true,
+                    include_shared_with_me: true,
+                    read_only: false,
+                    use_file_keyring,
+                });
+                cfg.save(&cfg_path).map_err(|e| e.to_string())?;
+                let _ = IpcClient::new(sock).reload_config().await;
+                Ok(account_id)
+            }
+            .await;
+            let _ = done_tx.send(res).await;
+        });
+
+        let slot = auth_url_slot.clone();
+        let copy_btn = copy_url_btn.clone();
+        glib::spawn_future_local(async move {
+            if let Ok(url) = url_rx.await {
+                *slot.borrow_mut() = Some(url);
+                copy_btn.set_sensitive(true);
+            }
+        });
+
+        let btn_done = btn.clone();
+        let status_row_done = status_row.clone();
+        let dlg_done = dialog_c.clone();
+        let c_done = ctrl_c.clone();
+        glib::spawn_future_local(async move {
+            if let Ok(res) = done_rx.recv().await {
+                match res {
+                    Ok(acc_id) => {
+                        dlg_done.close();
+                        show_toast(&c_done, &format!("Connected account '{acc_id}'"));
+                        refresh_all(&c_done);
+                    }
+                    Err(err) => {
+                        btn_done.set_sensitive(true);
+                        status_row_done.set_title("Sign-in failed");
+                        status_row_done.set_subtitle(&err);
+                    }
+                }
+            }
+        });
+    });
+
+    dialog.present(Some(&ctrl.window));
 }
