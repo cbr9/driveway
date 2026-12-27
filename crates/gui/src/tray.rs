@@ -1,5 +1,10 @@
-#[cfg(target_os = "linux")]
 use std::path::PathBuf;
+
+use ksni::menu::{MenuItem, StandardItem};
+use ksni::{Icon, Status, ToolTip, Tray, TrayMethods};
+use tracing::warn;
+
+use drivevfs_ipc::IpcClient;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayBadge {
@@ -78,22 +83,20 @@ pub fn render_tray_rgba(badge: TrayBadge, size: u32) -> Vec<u8> {
     data
 }
 
-#[cfg(target_os = "linux")]
-pub fn render_tray_icon(badge: TrayBadge, size: i32) -> ksni::Icon {
+pub fn render_tray_icon(badge: TrayBadge, size: i32) -> Icon {
     let rgba = render_tray_rgba(badge, size.max(1) as u32);
     let mut data = Vec::with_capacity(rgba.len());
     for px in rgba.as_chunks::<4>().0 {
         // Convert RGBA -> ARGB32 for StatusNotifierItem
         data.extend_from_slice(&[px[3], px[0], px[1], px[2]]);
     }
-    ksni::Icon {
+    Icon {
         width: size,
         height: size,
         data,
     }
 }
 
-#[cfg(target_os = "linux")]
 #[derive(Clone)]
 pub struct DriveTray {
     pub badge: TrayBadge,
@@ -103,7 +106,6 @@ pub struct DriveTray {
     pub socket_path: PathBuf,
 }
 
-#[cfg(target_os = "linux")]
 impl DriveTray {
     pub fn new(socket_path: PathBuf) -> Self {
         Self {
@@ -130,8 +132,7 @@ impl DriveTray {
     }
 }
 
-#[cfg(target_os = "linux")]
-impl ksni::Tray for DriveTray {
+impl Tray for DriveTray {
     fn id(&self) -> String {
         "drivevfs".into()
     }
@@ -140,28 +141,26 @@ impl ksni::Tray for DriveTray {
         "drivevfs".into()
     }
 
-    fn status(&self) -> ksni::Status {
+    fn status(&self) -> Status {
         match self.badge {
-            TrayBadge::Conflict => ksni::Status::NeedsAttention,
-            _ => ksni::Status::Active,
+            TrayBadge::Conflict => Status::NeedsAttention,
+            _ => Status::Active,
         }
     }
 
-    fn icon_pixmap(&self) -> Vec<ksni::Icon> {
+    fn icon_pixmap(&self) -> Vec<Icon> {
         vec![render_tray_icon(self.badge, 24)]
     }
 
-    fn tool_tip(&self) -> ksni::ToolTip {
-        ksni::ToolTip {
+    fn tool_tip(&self) -> ToolTip {
+        ToolTip {
             title: "drivevfs".into(),
             description: self.status_text.clone(),
             ..Default::default()
         }
     }
 
-    fn menu(&self) -> Vec<ksni::menu::MenuItem<Self>> {
-        use ksni::menu::{MenuItem, StandardItem};
-
+    fn menu(&self) -> Vec<MenuItem<Self>> {
         let mut items: Vec<MenuItem<Self>> = vec![StandardItem {
             label: self.status_text.clone(),
             enabled: false,
@@ -175,8 +174,7 @@ impl ksni::Tray for DriveTray {
                 StandardItem {
                     label: "Open Drive Folder".into(),
                     activate: Box::new(move |_| {
-                        let target = mnt_path.to_string_lossy();
-                        let _ = drivevfs_core::platform::open_with_system(&target);
+                        let _ = std::process::Command::new("xdg-open").arg(&mnt_path).spawn();
                     }),
                     ..Default::default()
                 }
@@ -191,7 +189,7 @@ impl ksni::Tray for DriveTray {
                 activate: Box::new(move |_| {
                     let s = sock_sync.clone();
                     tokio::spawn(async move {
-                        let _ = drivevfs_ipc::IpcClient::new(s).sync_now(None).await;
+                        let _ = IpcClient::new(s).sync_now(None).await;
                     });
                 }),
                 ..Default::default()
@@ -212,9 +210,7 @@ impl ksni::Tray for DriveTray {
                 activate: Box::new(move |_| {
                     let s = sock_pause.clone();
                     tokio::spawn(async move {
-                        let _ = drivevfs_ipc::IpcClient::new(s)
-                            .set_paused(None, next_paused)
-                            .await;
+                        let _ = IpcClient::new(s).set_paused(None, next_paused).await;
                     });
                 }),
                 ..Default::default()
@@ -235,18 +231,12 @@ impl ksni::Tray for DriveTray {
     }
 }
 
-#[cfg(target_os = "linux")]
 pub async fn spawn_tray_graceful(socket_path: PathBuf) -> Option<ksni::Handle<DriveTray>> {
-    use ksni::TrayMethods;
-
     let tray = DriveTray::new(socket_path);
     match tray.spawn().await {
         Ok(handle) => Some(handle),
         Err(e) => {
-            tracing::warn!(
-                error = %e,
-                "StatusNotifierItem tray unavailable; continuing without tray icon"
-            );
+            warn!(error = %e, "StatusNotifierItem tray unavailable; continuing without tray icon");
             None
         }
     }
@@ -273,7 +263,6 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn renders_argb32_tray_icons_for_all_states() {
         for badge in [
@@ -292,17 +281,14 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn updates_badge_priority_and_builds_menu() {
-        use ksni::Tray;
-
         let mut tray = DriveTray::new(PathBuf::from("/tmp/test.sock"));
         tray.update_from_status(true, false, true, 0, Some(PathBuf::from("/tmp/mnt")));
         assert_eq!(tray.badge, TrayBadge::Syncing);
         tray.update_from_status(false, true, true, 2, Some(PathBuf::from("/tmp/mnt")));
         assert_eq!(tray.badge, TrayBadge::Conflict);
-        assert_eq!(tray.status(), ksni::Status::NeedsAttention);
+        assert_eq!(tray.status(), Status::NeedsAttention);
         assert!(tray.menu().len() >= 5);
     }
 }

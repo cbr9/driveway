@@ -46,7 +46,6 @@ async fn multi_account_daemon_serves_all_ipc_operations() {
         poll_interval_secs: 60,
         cache_high_watermark_bytes: 1024 * 100,
         cache_low_watermark_bytes: 1024 * 50,
-        vfs_backend: Default::default(),
         accounts: vec![
             AccountConfig {
                 id: "personal".into(),

@@ -982,8 +982,8 @@ fn handle_message(ctrl: &Rc<Controller>, msg: Message) {
                 .active_account_status()
                 .map(|a| a.mount_point.clone());
             match maybe_mnt {
-                Some(mnt) => match drivevfs_core::platform::open_with_system(&mnt) {
-                    Ok(()) => show_toast(ctrl, &format!("Opened {mnt}")),
+                Some(mnt) => match std::process::Command::new("xdg-open").arg(&mnt).spawn() {
+                    Ok(_) => show_toast(ctrl, &format!("Opened {mnt}")),
                     Err(e) => show_toast(ctrl, &format!("Could not open folder: {e}")),
                 },
                 None => show_toast(ctrl, "No active account mount point available"),

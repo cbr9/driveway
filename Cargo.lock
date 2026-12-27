@@ -649,7 +649,6 @@ dependencies = [
  "rand 0.9.5",
  "reqwest",
  "rustls",
- "security-framework",
  "serde",
  "serde_json",
  "sha2",

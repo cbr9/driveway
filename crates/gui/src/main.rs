@@ -1,9 +1,12 @@
 use std::path::PathBuf;
+use std::time::Duration;
 
 use clap::Parser;
 use tracing_subscriber::EnvFilter;
 
 use drivevfs_core::config::{default_config_path, Config};
+use drivevfs_gui::tray::spawn_tray_graceful;
+use drivevfs_ipc::IpcClient;
 
 #[derive(Debug, Parser)]
 #[command(name = "drivevfs-gui", about = "Desktop tray and management UI for drivevfs")]
@@ -33,44 +36,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cfg = Config::load_or_default(&cfg_path).unwrap_or_default();
     let sock = args.socket.unwrap_or_else(|| cfg.ipc_socket_path.clone());
 
-    #[cfg(target_os = "linux")]
-    {
-        if args.tray_only {
-            let rt = tokio::runtime::Runtime::new()?;
-            rt.block_on(run_tray_loop(sock))?;
-            return Ok(());
-        }
-
-        if !args.no_tray {
-            let tray_sock = sock.clone();
-            std::thread::spawn(move || {
-                if let Ok(rt) = tokio::runtime::Runtime::new() {
-                    let _ = rt.block_on(run_tray_loop(tray_sock));
-                }
-            });
-        }
-
-        drivevfs_gui::gnome::run(sock)?;
+    if args.tray_only {
+        let rt = tokio::runtime::Runtime::new()?;
+        rt.block_on(run_tray_loop(sock))?;
+        return Ok(());
     }
 
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (sock, args.tray_only, args.no_tray);
-        eprintln!(
-            "drivevfs-gui uses GTK4/libadwaita on Linux. On macOS, build and run the native SwiftUI app in macos/DriveVFS/ (./macos/scripts/build-app.sh)."
-        );
+    if !args.no_tray {
+        let tray_sock = sock.clone();
+        std::thread::spawn(move || {
+            if let Ok(rt) = tokio::runtime::Runtime::new() {
+                let _ = rt.block_on(run_tray_loop(tray_sock));
+            }
+        });
     }
 
+    drivevfs_gui::gnome::run(sock)?;
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
 async fn run_tray_loop(sock: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
-    use std::time::Duration;
-
-    use drivevfs_gui::tray::spawn_tray_graceful;
-    use drivevfs_ipc::IpcClient;
-
     let Some(handle) = spawn_tray_graceful(sock.clone()).await else {
         return Ok(());
     };

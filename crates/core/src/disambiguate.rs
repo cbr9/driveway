@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use crate::gdoc::{gdoc_stub_filename, StubFormat};
+use crate::gdoc::gdoc_desktop_filename;
 use crate::model::NodeKind;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,7 +30,7 @@ pub fn sanitize_name(name: &str) -> String {
 pub fn base_display_name(raw_name: &str, kind: NodeKind) -> String {
     let sanitized = sanitize_name(raw_name);
     if kind == NodeKind::GoogleDocStub {
-        gdoc_stub_filename(StubFormat::native(), &sanitized)
+        gdoc_desktop_filename(&sanitized)
     } else {
         sanitized
     }
@@ -39,9 +39,6 @@ pub fn base_display_name(raw_name: &str, kind: NodeKind) -> String {
 fn split_stem_and_ext(name: &str) -> (&str, &str) {
     if let Some(stem) = name.strip_suffix(".desktop") {
         return (stem, ".desktop");
-    }
-    if let Some(stem) = name.strip_suffix(".webloc") {
-        return (stem, ".webloc");
     }
     if let Some(idx) = name.rfind('.') {
         if idx > 0 {
@@ -175,7 +172,7 @@ mod tests {
     }
 
     #[test]
-    fn preserves_native_stub_suffix_for_duplicate_gdocs() {
+    fn preserves_desktop_suffix_for_duplicate_gdocs() {
         let entries = vec![
             SiblingEntry {
                 remote_id: "doc_111111".into(),
@@ -190,31 +187,8 @@ mod tests {
                 created_at: 2,
             },
         ];
-        let ext = StubFormat::native().extension();
         let map = disambiguate_siblings(&entries);
-        assert_eq!(map["doc_111111"], format!("Spec{ext}"));
-        assert_eq!(map["doc_222222"], format!("Spec (doc_22){ext}"));
-    }
-
-    #[test]
-    fn preserves_webloc_suffix() {
-        assert_eq!(split_stem_and_ext("Spec.webloc"), ("Spec", ".webloc"));
-        let entries = vec![
-            SiblingEntry {
-                remote_id: "doc_111111".into(),
-                raw_name: "Spec.webloc".into(),
-                kind: NodeKind::File,
-                created_at: 1,
-            },
-            SiblingEntry {
-                remote_id: "doc_222222".into(),
-                raw_name: "Spec.webloc".into(),
-                kind: NodeKind::File,
-                created_at: 2,
-            },
-        ];
-        let map = disambiguate_siblings(&entries);
-        assert_eq!(map["doc_111111"], "Spec.webloc");
-        assert_eq!(map["doc_222222"], "Spec (doc_22).webloc");
+        assert_eq!(map["doc_111111"], "Spec.desktop");
+        assert_eq!(map["doc_222222"], "Spec (doc_22).desktop");
     }
 }
