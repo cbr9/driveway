@@ -70,7 +70,8 @@ driveway/
 - **Multi-DE GTK4 / `libadwaita` UI + smart tray:** Responsive `AdwNavigationSplitView` that collapses automatically at narrow tiling widths (`<= 680sp`), Wayland `app_id` matching (`dev.driveway.Gui`), bottom account switcher + in-app Google Sign-In dialog, one-click OAuth re-auth banner & desktop notification on expired sessions, Drive Web UI buttons (header My Drive, breadcrumb current folder, per-row folder/file web previewer), global Drive search (`Ctrl+Shift+F` / **All Drive** toggle), File Details dialog (checksums, cached bytes, copy Drive link), per-folder Backup Editor dialog, expanded Settings (Sign Out, Sync & Behavior toggles, bandwidth limits), portal-backed `"Move…"` folder chooser, `"Deletions"` confirmation tab, conflict local preview expander, keyboard shortcuts (`Ctrl+F`, `Ctrl+Shift+F`, `Alt+Left`, `Ctrl+R`/`F5`), persisted color scheme, and a `ksni` StatusNotifierItem tray (with **Open My Drive on Web** and **Back Up Folders Now**) that only hides-on-close when a tray host is active.
 - **Waybar & status-bar integration:** `driveway status --waybar` emits Waybar-ready JSON (`text`, `tooltip`, `class`) with live syncing, offline, paused, conflict, deletion, and sign-in-required states.
 - **Safe deletion confirmation & offline-added file ingestion:** Files added into the mount directory while `drivewayd` is stopped are ingested before FUSE mounts and queued for upload. Deleting synced files/folders while mounted pauses remote removal in a `pending_deletions` queue until you explicitly choose **Delete from Drive** or **Restore**.
-- **Easy folder relocation:** Move an account's Google Drive mount folder anytime via Settings → **Move…** or `driveway move-folder <PATH>`, which unmounts cleanly, relocates any local files, persists `config.toml`, and remounts.
+- **Easy folder & cache relocation:** Move an account's Google Drive mount folder anytime via Settings → **Move…** or `driveway move-folder <PATH>`, and move the disk cache (`chunks`, `dirty`, `conflicts`) across drives anytime via Settings → Local Cache → **Move…** or `driveway cache move <PATH>` (copy + remove fallback on `EXDEV`, live `BlockCache` switch, and automatic SQLite staging path rewrite).
+- **Declarative & Nix-aware configuration:** Every setting (`cache_dir`, `data_dir`, watermarks, bandwidth limits, poll interval, `theme`, accounts, backup folders, and `oauth_client_id_file` / `oauth_client_secret_file` for `sops-nix`/`agenix`) can be declared in `config.toml` or via Home Manager's `services.driveway.settings`. When `config.toml` is read-only or symlinked into `/nix/store`, `drivewayd` refuses config mutations without clobbering symlinks, `driveway login` stores tokens in the keyring without rewriting the config, and the GUI shows a **Nix (Read-Only)** badge/banner and disables only config-editing controls while keeping runtime actions (Sync, Pause, Prune, Conflicts, Deletions, Re-auth) enabled.
 - **Individual local folder backups with `inotify` & excludes:** Back up any local folders outside the FUSE mount (such as `~/Documents` or `~/Pictures`) straight into `/Backups/<hostname>/<FolderName>` in **My Drive**, keeping originals untouched on local disk. Uses a safe Linux `inotify` watcher (with periodic fallback scan) for near-instant uploads and `.gitignore`-style exclude glob patterns editable in the GUI or CLI.
 - **D-Bus sleep/network wake, bandwidth throttling & concurrent uploads:** `drivewayd` listens on system D-Bus (`login1.Manager.PrepareForSleep` and `NetworkManager.StateChanged`) via `zbus` to resync immediately on wake or reconnect, enforces optional async token-bucket upload/download bandwidth limits (`KiB/s`), and uploads independent dirty files concurrently.
 - **100% safe Rust:** All 11 workspace crates build with `[workspace.lints.rust] unsafe_code = "forbid"` and zero `unsafe` blocks in `driveway`.
@@ -156,6 +157,30 @@ Example flake / Home Manager usage:
             # Use driveway.packages.${system}.driveway-src to build from source instead.
             enableTray = true;
             trayOnly = true;
+
+            # Optional: declare config.toml in /nix/store (UI detects read-only Nix mode automatically).
+            # Leave unset to keep ~/.config/driveway/config.toml writable from the GUI/CLI.
+            settings = {
+              cache_dir = "/mnt/data/driveway-cache";
+              theme = "dark";
+              poll_interval_secs = 30;
+              max_upload_kbps = 0;
+              max_download_kbps = 0;
+              accounts = [
+                {
+                  id = "personal";
+                  mount_point = "~/GoogleDrive";
+                  oauth_client_id_file = "/run/secrets/google-client-id";
+                  oauth_client_secret_file = "/run/secrets/google-client-secret";
+                  backup_folders = [
+                    {
+                      local_path = "~/Documents";
+                      excludes = [ "target/" "node_modules/" "*.tmp" ];
+                    }
+                  ];
+                }
+              ];
+            };
           };
         }
       ];
@@ -163,6 +188,8 @@ Example flake / Home Manager usage:
   };
 }
 ```
+
+After switching to a declarative config, run `driveway login --account personal` once to authorize OAuth tokens into your keyring (without needing `--client-id` or modifying `config.toml`). You can inspect the active config mode and paths with `driveway config`.
 
 On NixOS, `homeManagerModules.default` and the flake wrapper preserve `/run/wrappers/bin` ahead of the store `fuse3` package so unprivileged mounts use the setuid `/run/wrappers/bin/fusermount3` wrapper.
 
@@ -233,8 +260,9 @@ driveway-gui --no-tray    # Window only
 ## CLI Reference
 
 ```text
-driveway login --client-id <ID> [--client-secret <SECRET>] [--mount <PATH>] [--account <ID>] [--file-keyring]
+driveway login [--client-id <ID>] [--client-secret <SECRET>] [--mount <PATH>] [--account <ID>] [--file-keyring]
 driveway logout [--account <ID>]
+driveway config [--json]
 driveway status [--account <ID>] [--waybar] [--json]
 driveway ls [PATH] [--account <ID>] [--json]
 driveway search <QUERY> [--limit <N>] [--account <ID>] [--json]
@@ -258,6 +286,7 @@ driveway restore-deleted <DELETION_ID> [--account <ID>]
 driveway cache stats [--account <ID>] [--json]
 driveway cache prune [--target-mb <N>] [--account <ID>]
 driveway cache limit --high-mb <N> --low-mb <N>
+driveway cache move <NEW_PATH>
 driveway sync-now [--account <ID>]
 driveway pause [--account <ID>]
 driveway resume [--account <ID>]

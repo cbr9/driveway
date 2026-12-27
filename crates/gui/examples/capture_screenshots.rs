@@ -10,8 +10,8 @@ use driveway_core::model::{
 use driveway_gui::gnome::{capture_screenshots, ScreenshotSpec};
 use driveway_gui::state::{Tab, ThemePreference};
 use driveway_ipc::{
-    AccountStatus, BackupFolderStatus, CacheStatsReport, DaemonService, IpcEvent, IpcRequest,
-    IpcResponse, IpcServer, NodeSummary,
+    AccountStatus, BackupFolderStatus, CacheStatsReport, ConfigInfo, DaemonService, IpcEvent,
+    IpcRequest, IpcResponse, IpcServer, NodeSummary,
 };
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
@@ -356,6 +356,16 @@ impl DaemonService for DemoDaemon {
                     low_watermark_bytes: 4096 * 1024 * 1024,
                 }],
             },
+            IpcRequest::ConfigInfo => IpcResponse::ConfigInfo(ConfigInfo {
+                config_path: "/home/alex/.config/driveway/config.toml".into(),
+                resolved_path: None,
+                read_only: false,
+                nix_managed: false,
+                reason: None,
+                cache_dir: "/home/alex/.cache/driveway".into(),
+                data_dir: "/home/alex/.local/share/driveway".into(),
+                managed_theme: None,
+            }),
             _ => IpcResponse::Ok,
         }
     }
