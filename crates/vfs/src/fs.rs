@@ -19,7 +19,7 @@ use tokio::sync::{Mutex, Notify};
 use drivevfs_cache::BlockCache;
 use drivevfs_core::error::CoreError;
 use drivevfs_core::gdoc::render_gdoc_desktop_stub;
-use drivevfs_core::model::{NodeKind, ROOT_INODE};
+use drivevfs_core::model::{CacheInvalidation, NodeKind, ROOT_INODE};
 use drivevfs_store::{NodeRow, Store, UploadOpKind};
 
 use crate::attr::{node_to_file_attr, node_to_fuse_file_type, DEFAULT_TTL};
@@ -44,6 +44,7 @@ pub struct DriveFs {
     gid: u32,
     handles: Arc<Mutex<HashMap<u64, OpenHandle>>>,
     next_fh: Arc<AtomicU64>,
+    kernel_notify: Arc<std::sync::Mutex<Option<fuse3::notify::Notify>>>,
 }
 
 impl DriveFs {
@@ -64,6 +65,29 @@ impl DriveFs {
             gid,
             handles: Arc::new(Mutex::new(HashMap::new())),
             next_fh: Arc::new(AtomicU64::new(1)),
+            kernel_notify: Arc::new(std::sync::Mutex::new(None)),
+        }
+    }
+
+    pub async fn invalidate_kernel(&self, ev: CacheInvalidation) {
+        let maybe_notify = self
+            .kernel_notify
+            .lock()
+            .expect("kernel_notify poisoned")
+            .clone();
+        let Some(notify) = maybe_notify else {
+            return;
+        };
+        match ev {
+            CacheInvalidation::Inode(ino) => notify.invalid_inode(ino, 0, 0).await,
+            CacheInvalidation::Entry { parent, name } => {
+                notify.invalid_entry(parent, OsString::from(name)).await
+            }
+            CacheInvalidation::Delete {
+                parent,
+                child,
+                name,
+            } => notify.delete(parent, child, OsString::from(name)).await,
         }
     }
 
@@ -145,6 +169,7 @@ impl DriveFs {
                     "total_size": size,
                     "staging_path": staging_path.to_string_lossy(),
                     "local_md5": md5_hex,
+                    "mtime": node.mtime,
                 }),
             )
         } else {
@@ -157,6 +182,7 @@ impl DriveFs {
                     "total_size": size,
                     "staging_path": staging_path.to_string_lossy(),
                     "local_md5": md5_hex,
+                    "mtime": node.mtime,
                     "base_revision_id": base_rev.or(node.revision_id),
                     "base_md5": base_md5,
                 }),
@@ -260,7 +286,13 @@ impl Filesystem for DriveFs {
         Ok(ReplyInit::new(max_write))
     }
 
-    async fn destroy(&self, _req: Request) {}
+    async fn ready(&self, notify: fuse3::notify::Notify) {
+        *self.kernel_notify.lock().expect("kernel_notify poisoned") = Some(notify);
+    }
+
+    async fn destroy(&self, _req: Request) {
+        *self.kernel_notify.lock().expect("kernel_notify poisoned") = None;
+    }
 
     async fn lookup(&self, _req: Request, parent: Inode, name: &OsStr) -> fuse3::Result<ReplyEntry> {
         let name_str = name.to_str().ok_or_else(|| Errno::from(libc::ENOENT))?;
@@ -299,15 +331,17 @@ impl Filesystem for DriveFs {
         set_attr: SetAttr,
     ) -> fuse3::Result<ReplyAttr> {
         let node = self.get_node_or_enoent(inode)?;
+        let req_mtime = set_attr.mtime.map(|t| t.sec);
+
         if let Some(new_size) = set_attr.size {
             self.check_writable_node(&node)?;
-            let now = Utc::now().timestamp();
+            let ts = req_mtime.unwrap_or_else(|| Utc::now().timestamp());
             self.cache
                 .truncate(inode, new_size)
                 .await
                 .map_err(Self::map_err)?;
             self.store
-                .update_node_size_mtime(inode, new_size, now)
+                .update_node_size_mtime(inode, new_size, ts)
                 .map_err(Self::map_err)?;
             if let Some(fh_val) = fh {
                 let mut map = self.handles.lock().await;
@@ -319,7 +353,7 @@ impl Filesystem for DriveFs {
                 let (size, md5_hex, staging_path) =
                     self.cache.finalize_dirty(inode).map_err(Self::map_err)?;
                 self.store
-                    .mark_dirty(inode, size, now, Some(&md5_hex))
+                    .mark_dirty(inode, size, ts, Some(&md5_hex))
                     .map_err(Self::map_err)?;
                 self.store
                     .cancel_content_uploads_for_inode(inode)
@@ -334,6 +368,7 @@ impl Filesystem for DriveFs {
                             "total_size": size,
                             "staging_path": staging_path.to_string_lossy(),
                             "local_md5": md5_hex,
+                            "mtime": ts,
                         }),
                     )
                 } else {
@@ -346,6 +381,7 @@ impl Filesystem for DriveFs {
                             "total_size": size,
                             "staging_path": staging_path.to_string_lossy(),
                             "local_md5": md5_hex,
+                            "mtime": ts,
                             "base_revision_id": node.revision_id,
                             "base_md5": node.md5,
                         }),
@@ -353,6 +389,21 @@ impl Filesystem for DriveFs {
                 };
                 self.store
                     .enqueue_upload(inode, op_kind, &payload.to_string())
+                    .map_err(Self::map_err)?;
+                self.sync_notify.notify_one();
+            }
+        } else if let Some(mtime) = req_mtime {
+            self.check_writable_node(&node)?;
+            self.store
+                .update_node_mtime(inode, mtime)
+                .map_err(Self::map_err)?;
+            if !node.dirty && !node.is_local_only_id() {
+                let payload = json!({
+                    "remote_id": node.remote_id,
+                    "mtime": mtime,
+                });
+                self.store
+                    .enqueue_upload(inode, UploadOpKind::UpdateMetadata, &payload.to_string())
                     .map_err(Self::map_err)?;
                 self.sync_notify.notify_one();
             }
@@ -824,6 +875,9 @@ impl Filesystem for DriveFs {
             .map_err(Self::map_err)?
         {
             if existing.inode != node.inode {
+                if existing.read_only || existing.kind == NodeKind::VirtualFolder {
+                    return Err(Errno::from(libc::EACCES));
+                }
                 if existing.kind.is_dir()
                     && !self
                         .store
@@ -833,6 +887,76 @@ impl Filesystem for DriveFs {
                 {
                     return Err(Errno::from(libc::ENOTEMPTY));
                 }
+
+                // Editor atomic-save: local temp file renamed over a synced remote file
+                // adopts the remote file ID so sharing links & revision history stay intact.
+                if node.is_local_only_id()
+                    && node.kind == NodeKind::File
+                    && !existing.is_local_only_id()
+                    && existing.kind == NodeKind::File
+                {
+                    self.store
+                        .cancel_uploads_for_inode(existing.inode)
+                        .map_err(Self::map_err)?;
+                    self.store
+                        .cancel_uploads_for_inode(node.inode)
+                        .map_err(Self::map_err)?;
+                    let (adopted, base_rev, base_md5) = self
+                        .store
+                        .adopt_remote_identity_on_atomic_replace(
+                            node.inode,
+                            existing.inode,
+                            new_parent,
+                            new_name_str,
+                        )
+                        .map_err(Self::map_err)?;
+
+                    let mut has_open_writable = false;
+                    {
+                        let mut map = self.handles.lock().await;
+                        for h in map.values_mut() {
+                            if h.inode == adopted.inode {
+                                h.base_revision_id = base_rev.clone();
+                                h.base_md5 = base_md5.clone();
+                                if h.writable {
+                                    has_open_writable = true;
+                                }
+                            }
+                        }
+                    }
+
+                    if !has_open_writable {
+                        let (size, md5_hex, staging_path) = self
+                            .cache
+                            .finalize_dirty(adopted.inode)
+                            .map_err(Self::map_err)?;
+                        let ts = adopted.mtime;
+                        self.store
+                            .mark_dirty(adopted.inode, size, ts, Some(&md5_hex))
+                            .map_err(Self::map_err)?;
+                        let payload = json!({
+                            "remote_id": adopted.remote_id,
+                            "name": adopted.name,
+                            "mime_type": adopted.mime_type,
+                            "total_size": size,
+                            "staging_path": staging_path.to_string_lossy(),
+                            "local_md5": md5_hex,
+                            "mtime": ts,
+                            "base_revision_id": base_rev,
+                            "base_md5": base_md5,
+                        });
+                        self.store
+                            .enqueue_upload(
+                                adopted.inode,
+                                UploadOpKind::UpdateContent,
+                                &payload.to_string(),
+                            )
+                            .map_err(Self::map_err)?;
+                        self.sync_notify.notify_one();
+                    }
+                    return Ok(());
+                }
+
                 self.store
                     .cancel_uploads_for_inode(existing.inode)
                     .map_err(Self::map_err)?;
@@ -863,6 +987,45 @@ impl Filesystem for DriveFs {
                 .enqueue_upload(node.inode, UploadOpKind::RenameMove, &payload.to_string())
                 .map_err(Self::map_err)?;
             self.sync_notify.notify_one();
+        } else if node.kind == NodeKind::File {
+            let has_open_writable = self
+                .handles
+                .lock()
+                .await
+                .values()
+                .any(|h| h.inode == node.inode && h.writable);
+            if !has_open_writable {
+                let updated = self.get_node_or_enoent(node.inode)?;
+                let staging = self
+                    .cache
+                    .dirty_staging_path(updated.inode, updated.generation);
+                if staging.exists() {
+                    let (size, md5_hex, staging_path) = self
+                        .cache
+                        .finalize_dirty(updated.inode)
+                        .map_err(Self::map_err)?;
+                    self.store
+                        .cancel_content_uploads_for_inode(updated.inode)
+                        .map_err(Self::map_err)?;
+                    let payload = json!({
+                        "parent_inode": new_parent,
+                        "name": updated.name,
+                        "mime_type": updated.mime_type,
+                        "total_size": size,
+                        "staging_path": staging_path.to_string_lossy(),
+                        "local_md5": md5_hex,
+                        "mtime": updated.mtime,
+                    });
+                    self.store
+                        .enqueue_upload(
+                            updated.inode,
+                            UploadOpKind::CreateFile,
+                            &payload.to_string(),
+                        )
+                        .map_err(Self::map_err)?;
+                    self.sync_notify.notify_one();
+                }
+            }
         }
         Ok(())
     }

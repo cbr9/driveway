@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use bytes::{Bytes, BytesMut};
 use chrono::Utc;
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::{Mutex, Notify, Semaphore};
 use tracing::debug;
 use uuid::Uuid;
 
@@ -15,6 +15,10 @@ use drivevfs_gdrive::GDriveClient;
 use drivevfs_store::{CacheStats, NodeRow, Store};
 
 type ChunkKey = (u64, u64, u64); // (inode, generation, chunk_index)
+type InFlightMap = Arc<std::sync::Mutex<HashMap<ChunkKey, Arc<Notify>>>>;
+type ReadSeqMap = Arc<std::sync::Mutex<HashMap<(u64, u64), (u64, u32)>>>;
+
+const DEFAULT_READAHEAD_CHUNKS: u64 = 3;
 
 struct SingleflightGuard {
     in_flight: Arc<std::sync::Mutex<HashMap<ChunkKey, Arc<Notify>>>>,
@@ -48,14 +52,19 @@ impl Drop for SingleflightGuard {
 }
 
 pub struct BlockCache {
-    cache_dir: PathBuf,
+    cache_dir: Arc<PathBuf>,
     chunk_size: u64,
+    readahead_chunks: u64,
     high_watermark: AtomicU64,
     low_watermark: AtomicU64,
     store: Store,
     client: Arc<GDriveClient>,
     open_handles: Arc<Mutex<HashMap<(u64, u64), usize>>>,
-    in_flight: Arc<std::sync::Mutex<HashMap<ChunkKey, Arc<Notify>>>>,
+    in_flight: InFlightMap,
+    read_seq: ReadSeqMap,
+    pending_chunk_touches: Arc<std::sync::Mutex<HashMap<ChunkKey, i64>>>,
+    pending_node_touches: Arc<std::sync::Mutex<HashMap<u64, i64>>>,
+    prefetch_sem: Arc<Semaphore>,
 }
 
 impl BlockCache {
@@ -71,15 +80,25 @@ impl BlockCache {
         std::fs::create_dir_all(cache_dir.join("dirty"))?;
         std::fs::create_dir_all(cache_dir.join("conflicts"))?;
         Ok(Self {
-            cache_dir,
+            cache_dir: Arc::new(cache_dir),
             chunk_size: chunk_size.max(1),
+            readahead_chunks: DEFAULT_READAHEAD_CHUNKS,
             high_watermark: AtomicU64::new(high_watermark),
             low_watermark: AtomicU64::new(low_watermark),
             store,
             client,
             open_handles: Arc::new(Mutex::new(HashMap::new())),
             in_flight: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            read_seq: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            pending_chunk_touches: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            pending_node_touches: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            prefetch_sem: Arc::new(Semaphore::new(4)),
         })
+    }
+
+    pub fn with_readahead(mut self, chunks: u64) -> Self {
+        self.readahead_chunks = chunks;
+        self
     }
 
     pub fn cache_dir(&self) -> &Path {
@@ -157,25 +176,14 @@ impl BlockCache {
         self.open_handles.lock().await.keys().copied().collect()
     }
 
-    fn has_valid_chunk(&self, inode: u64, generation: u64, chunk_index: u64) -> CoreResult<bool> {
-        if !self.store.has_chunk(inode, generation, chunk_index)? {
-            return Ok(false);
-        }
-        if self.chunk_path(inode, generation, chunk_index).exists() {
-            Ok(true)
-        } else {
-            let _ = self.store.delete_chunk(inode, generation, chunk_index);
-            Ok(false)
-        }
-    }
-
     pub async fn read_at(&self, inode: u64, offset: u64, size: u32) -> CoreResult<Bytes> {
         if size == 0 {
             return Ok(Bytes::new());
         }
-        let node = self
-            .store
-            .get_node(inode)?
+        let store_lookup = self.store.clone();
+        let node = tokio::task::spawn_blocking(move || store_lookup.get_node(inode))
+            .await
+            .map_err(|e| CoreError::Other(format!("blocking task failed: {e}")))??
             .ok_or_else(|| CoreError::NotFound(format!("inode {inode}")))?;
 
         let staging = self.dirty_staging_path(inode, node.generation);
@@ -183,7 +191,10 @@ impl BlockCache {
             if !staging.exists() {
                 return Ok(Bytes::new());
             }
-            return read_file_slice(&staging, offset, size as usize);
+            let sz = size as usize;
+            return tokio::task::spawn_blocking(move || read_file_slice(&staging, offset, sz))
+                .await
+                .map_err(|e| CoreError::Other(format!("blocking task failed: {e}")))?;
         }
 
         if node.size == 0 || offset >= node.size {
@@ -197,24 +208,126 @@ impl BlockCache {
         self.ensure_chunks_present(&node, first_chunk, last_chunk)
             .await?;
 
-        let now = Utc::now().timestamp();
-        let mut out = BytesMut::with_capacity((end_exclusive - offset) as usize);
-        for chunk_idx in first_chunk..=last_chunk {
-            let path = self.chunk_path(inode, node.generation, chunk_idx);
-            let data = std::fs::read(&path)?;
-            let chunk_start_byte = chunk_idx * self.chunk_size;
-            let slice_start = offset.saturating_sub(chunk_start_byte) as usize;
-            let slice_end = (end_exclusive - chunk_start_byte)
-                .min(data.len() as u64) as usize;
-            if slice_start < slice_end {
-                out.extend_from_slice(&data[slice_start..slice_end]);
+        let chunk_size = self.chunk_size;
+        let cache_dir = self.cache_dir.clone();
+        let gen = node.generation;
+        let out = tokio::task::spawn_blocking(move || -> CoreResult<Bytes> {
+            let mut out = BytesMut::with_capacity((end_exclusive - offset) as usize);
+            for chunk_idx in first_chunk..=last_chunk {
+                let path = chunk_path_in(&cache_dir, inode, gen, chunk_idx);
+                let data = std::fs::read(&path)?;
+                let chunk_start_byte = chunk_idx * chunk_size;
+                let slice_start = offset.saturating_sub(chunk_start_byte) as usize;
+                let slice_end = (end_exclusive - chunk_start_byte)
+                    .min(data.len() as u64) as usize;
+                if slice_start < slice_end {
+                    out.extend_from_slice(&data[slice_start..slice_end]);
+                }
             }
-            let _ = self
-                .store
-                .touch_chunk(inode, node.generation, chunk_idx, now);
+            Ok(out.freeze())
+        })
+        .await
+        .map_err(|e| CoreError::Other(format!("blocking task failed: {e}")))??;
+
+        let now = Utc::now().timestamp();
+        {
+            let mut ct = self
+                .pending_chunk_touches
+                .lock()
+                .expect("chunk touches poisoned");
+            for chunk_idx in first_chunk..=last_chunk {
+                ct.insert((inode, gen, chunk_idx), now);
+            }
         }
-        let _ = self.store.touch_node(inode, now);
-        Ok(out.freeze())
+        {
+            let mut nt = self
+                .pending_node_touches
+                .lock()
+                .expect("node touches poisoned");
+            nt.insert(inode, now);
+        }
+
+        self.maybe_spawn_readahead(&node, first_chunk, last_chunk);
+        Ok(out)
+    }
+
+    pub async fn flush_touches(&self) -> CoreResult<()> {
+        let chunks: Vec<(u64, u64, u64, i64)> = {
+            let mut ct = self
+                .pending_chunk_touches
+                .lock()
+                .expect("chunk touches poisoned");
+            ct.drain()
+                .map(|((ino, gen, idx), ts)| (ino, gen, idx, ts))
+                .collect()
+        };
+        let nodes: Vec<(u64, i64)> = {
+            let mut nt = self
+                .pending_node_touches
+                .lock()
+                .expect("node touches poisoned");
+            nt.drain().collect()
+        };
+        if chunks.is_empty() && nodes.is_empty() {
+            return Ok(());
+        }
+        let store = self.store.clone();
+        tokio::task::spawn_blocking(move || store.flush_touches(&chunks, &nodes))
+            .await
+            .map_err(|e| CoreError::Other(format!("blocking task failed: {e}")))?
+    }
+
+    fn maybe_spawn_readahead(&self, node: &NodeRow, first_chunk: u64, last_chunk: u64) {
+        if self.readahead_chunks == 0 || node.size == 0 || node.is_local_only_id() {
+            return;
+        }
+        let should_prefetch = {
+            let mut seq = self.read_seq.lock().expect("read_seq poisoned");
+            let entry = seq.entry((node.inode, node.generation)).or_insert((first_chunk, 0));
+            let is_seq = entry.1 > 0 && first_chunk == entry.0 + 1;
+            if is_seq {
+                entry.0 = last_chunk;
+                entry.1 = entry.1.saturating_add(1);
+                true
+            } else {
+                entry.0 = last_chunk;
+                entry.1 = 1;
+                false
+            }
+        };
+        if !should_prefetch {
+            return;
+        }
+        let max_chunk = (node.size - 1) / self.chunk_size;
+        let pf_start = last_chunk + 1;
+        if pf_start > max_chunk {
+            return;
+        }
+        let pf_end = (pf_start + self.readahead_chunks - 1).min(max_chunk);
+        let sem = self.prefetch_sem.clone();
+        let Ok(permit) = sem.try_acquire_owned() else {
+            return;
+        };
+        let cache_dir = self.cache_dir.clone();
+        let chunk_size = self.chunk_size;
+        let store = self.store.clone();
+        let client = self.client.clone();
+        let in_flight = self.in_flight.clone();
+        let node_clone = node.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let _ = ensure_chunks_present_with(
+                &cache_dir,
+                chunk_size,
+                &store,
+                &client,
+                &in_flight,
+                &node_clone,
+                pf_start,
+                pf_end,
+            )
+            .await;
+        });
     }
 
     async fn ensure_chunks_present(
@@ -223,120 +336,17 @@ impl BlockCache {
         first_chunk: u64,
         last_chunk: u64,
     ) -> CoreResult<()> {
-        loop {
-            let mut owned: Vec<u64> = Vec::new();
-            let mut wait_notify = None;
-
-            {
-                let mut map = self.in_flight.lock().expect("in_flight mutex poisoned");
-                for idx in first_chunk..=last_chunk {
-                    if self.has_valid_chunk(node.inode, node.generation, idx)? {
-                        continue;
-                    }
-                    let key = (node.inode, node.generation, idx);
-                    if let Some(existing) = map.get(&key) {
-                        wait_notify = Some(existing.clone().notified_owned());
-                        break;
-                    }
-                    map.insert(key, Arc::new(Notify::new()));
-                    owned.push(idx);
-                }
-            }
-
-            if !owned.is_empty() {
-                let mut guard = SingleflightGuard {
-                    in_flight: self.in_flight.clone(),
-                    keys: owned
-                        .iter()
-                        .map(|idx| (node.inode, node.generation, *idx))
-                        .collect(),
-                };
-
-                // Group owned chunk indices into contiguous ranges and fetch each in a single HTTP Range call.
-                let mut i = 0usize;
-                while i < owned.len() {
-                    let run_start = owned[i];
-                    let mut run_end = run_start;
-                    while i + 1 < owned.len() && owned[i + 1] == run_end + 1 {
-                        i += 1;
-                        run_end = owned[i];
-                    }
-                    self.fetch_and_store_run(node, run_start, run_end, &mut guard)
-                        .await?;
-                    i += 1;
-                }
-            }
-
-            if let Some(notified) = wait_notify {
-                notified.await;
-                continue;
-            }
-
-            // Re-verify all chunks exist; loop if any vanished or raced.
-            let mut all_present = true;
-            for idx in first_chunk..=last_chunk {
-                if !self.has_valid_chunk(node.inode, node.generation, idx)? {
-                    all_present = false;
-                    break;
-                }
-            }
-            if all_present {
-                return Ok(());
-            }
-        }
-    }
-
-    async fn fetch_and_store_run(
-        &self,
-        node: &NodeRow,
-        run_start: u64,
-        run_end: u64,
-        guard: &mut SingleflightGuard,
-    ) -> CoreResult<()> {
-        let byte_start = run_start * self.chunk_size;
-        let byte_end_inclusive = ((run_end + 1) * self.chunk_size)
-            .min(node.size)
-            .saturating_sub(1);
-
-        debug!(
-            inode = node.inode,
-            remote_id = %node.remote_id,
-            run_start,
-            run_end,
-            byte_start,
-            byte_end_inclusive,
-            "fetching range"
-        );
-
-        let payload = self
-            .client
-            .get_range(&node.remote_id, byte_start, byte_end_inclusive)
-            .await?;
-
-        let now = Utc::now().timestamp();
-        for idx in run_start..=run_end {
-            let rel_start = ((idx - run_start) * self.chunk_size) as usize;
-            let expected_len = (((idx + 1) * self.chunk_size).min(node.size)
-                - idx * self.chunk_size) as usize;
-            let rel_end = (rel_start + expected_len).min(payload.len());
-            let slice = if rel_start < rel_end {
-                &payload[rel_start..rel_end]
-            } else {
-                return Err(CoreError::Api(format!(
-                    "short range response for {}: got {} bytes, expected chunk {idx}",
-                    node.remote_id,
-                    payload.len()
-                )));
-            };
-
-            let path = self.chunk_path(node.inode, node.generation, idx);
-            atomic_write_file(&path, slice)?;
-            self.store
-                .record_chunk(node.inode, node.generation, idx, slice.len() as u64, now)?;
-            guard.release_one(&(node.inode, node.generation, idx));
-        }
-
-        Ok(())
+        ensure_chunks_present_with(
+            &self.cache_dir,
+            self.chunk_size,
+            &self.store,
+            &self.client,
+            &self.in_flight,
+            node,
+            first_chunk,
+            last_chunk,
+        )
+        .await
     }
 
     pub async fn ensure_dirty_staging(
@@ -363,44 +373,62 @@ impl BlockCache {
 
         // Hydrate full remote content so partial writes preserve untouched bytes.
         self.hydrate_inode(inode, |_, _| {}).await?;
-        let tmp = path.with_extension(format!("tmp.{}", Uuid::new_v4()));
-        {
-            let mut out = std::fs::File::create(&tmp)?;
-            let last_chunk = (node.size - 1) / self.chunk_size;
-            for idx in 0..=last_chunk {
-                let cpath = self.chunk_path(inode, node.generation, idx);
-                let data = std::fs::read(&cpath)?;
-                out.write_all(&data)?;
+        let cache_dir = self.cache_dir.clone();
+        let chunk_size = self.chunk_size;
+        let gen = node.generation;
+        let node_size = node.size;
+        let out_path = path.clone();
+        tokio::task::spawn_blocking(move || -> CoreResult<()> {
+            let tmp = out_path.with_extension(format!("tmp.{}", Uuid::new_v4()));
+            {
+                let mut out = std::fs::File::create(&tmp)?;
+                let last_chunk = (node_size - 1) / chunk_size;
+                for idx in 0..=last_chunk {
+                    let cpath = chunk_path_in(&cache_dir, inode, gen, idx);
+                    let data = std::fs::read(&cpath)?;
+                    out.write_all(&data)?;
+                }
+                out.sync_data()?;
             }
-            out.sync_data()?;
-        }
-        std::fs::rename(&tmp, &path)?;
+            std::fs::rename(&tmp, &out_path)?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| CoreError::Other(format!("blocking task failed: {e}")))??;
         Ok(path)
     }
 
     pub async fn write_at(&self, inode: u64, offset: u64, data: &[u8]) -> CoreResult<u64> {
         let path = self.ensure_dirty_staging(inode, false).await?;
-        let mut file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)?;
-        file.seek(SeekFrom::Start(offset))?;
-        file.write_all(data)?;
-        let len = file.metadata()?.len();
-        Ok(len)
+        let data_vec = data.to_vec();
+        tokio::task::spawn_blocking(move || -> CoreResult<u64> {
+            let mut file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path)?;
+            file.seek(SeekFrom::Start(offset))?;
+            file.write_all(&data_vec)?;
+            Ok(file.metadata()?.len())
+        })
+        .await
+        .map_err(|e| CoreError::Other(format!("blocking task failed: {e}")))?
     }
 
     pub async fn truncate(&self, inode: u64, new_size: u64) -> CoreResult<()> {
         let path = self.ensure_dirty_staging(inode, new_size == 0).await?;
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)?;
-        file.set_len(new_size)?;
-        Ok(())
+        tokio::task::spawn_blocking(move || -> CoreResult<()> {
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path)?;
+            file.set_len(new_size)?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| CoreError::Other(format!("blocking task failed: {e}")))?
     }
 
     pub fn finalize_dirty(&self, inode: u64) -> CoreResult<(u64, String, PathBuf)> {
@@ -526,6 +554,7 @@ impl BlockCache {
     }
 
     pub async fn evict_if_needed(&self) -> CoreResult<(u64, usize)> {
+        self.flush_touches().await?;
         let high = self.high_watermark();
         let low = self.low_watermark();
         let stats = self.store.cache_stats()?;
@@ -536,6 +565,7 @@ impl BlockCache {
     }
 
     pub async fn prune_to(&self, target_bytes: u64) -> CoreResult<(u64, usize)> {
+        self.flush_touches().await?;
         let open = self.open_generations_snapshot().await;
         let mut stats = self.store.cache_stats()?;
         let mut freed_bytes = 0u64;
@@ -567,6 +597,182 @@ impl BlockCache {
 
         Ok((freed_bytes, removed_chunks))
     }
+}
+
+fn chunk_path_in(cache_dir: &Path, inode: u64, generation: u64, chunk_index: u64) -> PathBuf {
+    cache_dir
+        .join("chunks")
+        .join((inode % 256).to_string())
+        .join(inode.to_string())
+        .join(generation.to_string())
+        .join(chunk_index.to_string())
+}
+
+fn has_valid_chunk_in(
+    cache_dir: &Path,
+    store: &Store,
+    inode: u64,
+    generation: u64,
+    chunk_index: u64,
+) -> CoreResult<bool> {
+    if !store.has_chunk(inode, generation, chunk_index)? {
+        return Ok(false);
+    }
+    if chunk_path_in(cache_dir, inode, generation, chunk_index).exists() {
+        Ok(true)
+    } else {
+        let _ = store.delete_chunk(inode, generation, chunk_index);
+        Ok(false)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn ensure_chunks_present_with(
+    cache_dir: &Arc<PathBuf>,
+    chunk_size: u64,
+    store: &Store,
+    client: &GDriveClient,
+    in_flight: &InFlightMap,
+    node: &NodeRow,
+    first_chunk: u64,
+    last_chunk: u64,
+) -> CoreResult<()> {
+    loop {
+        let mut owned: Vec<u64> = Vec::new();
+        let mut wait_notify = None;
+
+        {
+            let mut map = in_flight.lock().expect("in_flight mutex poisoned");
+            for idx in first_chunk..=last_chunk {
+                if has_valid_chunk_in(cache_dir, store, node.inode, node.generation, idx)? {
+                    continue;
+                }
+                let key = (node.inode, node.generation, idx);
+                if let Some(existing) = map.get(&key) {
+                    wait_notify = Some(existing.clone().notified_owned());
+                    break;
+                }
+                map.insert(key, Arc::new(Notify::new()));
+                owned.push(idx);
+            }
+        }
+
+        if !owned.is_empty() {
+            let mut guard = SingleflightGuard {
+                in_flight: in_flight.clone(),
+                keys: owned
+                    .iter()
+                    .map(|idx| (node.inode, node.generation, *idx))
+                    .collect(),
+            };
+
+            let mut i = 0usize;
+            while i < owned.len() {
+                let run_start = owned[i];
+                let mut run_end = run_start;
+                while i + 1 < owned.len() && owned[i + 1] == run_end + 1 {
+                    i += 1;
+                    run_end = owned[i];
+                }
+                fetch_and_store_run_with(
+                    cache_dir,
+                    chunk_size,
+                    store,
+                    client,
+                    node,
+                    run_start,
+                    run_end,
+                    &mut guard,
+                )
+                .await?;
+                i += 1;
+            }
+        }
+
+        if let Some(notified) = wait_notify {
+            notified.await;
+            continue;
+        }
+
+        let mut all_present = true;
+        for idx in first_chunk..=last_chunk {
+            if !has_valid_chunk_in(cache_dir, store, node.inode, node.generation, idx)? {
+                all_present = false;
+                break;
+            }
+        }
+        if all_present {
+            return Ok(());
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_and_store_run_with(
+    cache_dir: &Arc<PathBuf>,
+    chunk_size: u64,
+    store: &Store,
+    client: &GDriveClient,
+    node: &NodeRow,
+    run_start: u64,
+    run_end: u64,
+    guard: &mut SingleflightGuard,
+) -> CoreResult<()> {
+    let byte_start = run_start * chunk_size;
+    let byte_end_inclusive = ((run_end + 1) * chunk_size)
+        .min(node.size)
+        .saturating_sub(1);
+
+    debug!(
+        inode = node.inode,
+        remote_id = %node.remote_id,
+        run_start,
+        run_end,
+        byte_start,
+        byte_end_inclusive,
+        "fetching range"
+    );
+
+    let payload = client
+        .get_range(&node.remote_id, byte_start, byte_end_inclusive)
+        .await?;
+
+    let now = Utc::now().timestamp();
+    let inode = node.inode;
+    let gen = node.generation;
+    let node_size = node.size;
+    let remote_id = node.remote_id.clone();
+    let dir_clone = cache_dir.clone();
+    let store_clone = store.clone();
+    let stored_indices = tokio::task::spawn_blocking(move || -> CoreResult<Vec<u64>> {
+        let mut done = Vec::with_capacity((run_end - run_start + 1) as usize);
+        for idx in run_start..=run_end {
+            let rel_start = ((idx - run_start) * chunk_size) as usize;
+            let expected_len = (((idx + 1) * chunk_size).min(node_size) - idx * chunk_size) as usize;
+            let rel_end = (rel_start + expected_len).min(payload.len());
+            let slice = if rel_start < rel_end {
+                &payload[rel_start..rel_end]
+            } else {
+                return Err(CoreError::Api(format!(
+                    "short range response for {remote_id}: got {} bytes, expected chunk {idx}",
+                    payload.len()
+                )));
+            };
+
+            let path = chunk_path_in(&dir_clone, inode, gen, idx);
+            atomic_write_file(&path, slice)?;
+            store_clone.record_chunk(inode, gen, idx, slice.len() as u64, now)?;
+            done.push(idx);
+        }
+        Ok(done)
+    })
+    .await
+    .map_err(|e| CoreError::Other(format!("blocking task failed: {e}")))??;
+
+    for idx in stored_indices {
+        guard.release_one(&(inode, gen, idx));
+    }
+    Ok(())
 }
 
 fn atomic_write_file(path: &Path, data: &[u8]) -> CoreResult<()> {
@@ -797,5 +1003,60 @@ mod tests {
         // Pinned chunks survive eviction
         let pinned_chunks = store.list_chunks_for_inode(ino_pinned, 1).unwrap();
         assert_eq!(pinned_chunks.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn sequential_reads_prefetch_ahead_chunks() {
+        let (_dir, srv, store, cache) = setup(1024, 0).await;
+        let ino = seed_node(&store, &srv.root_id(), "f1", "stream.bin", 4096);
+
+        // First read of chunk 0 fetches only chunk 0 (no premature prefetch).
+        cache.read_at(ino, 0, 1024).await.unwrap();
+        assert_eq!(media_requests(&srv).len(), 1);
+
+        // Sequential read of chunk 1 triggers background prefetch for chunks 2..=3.
+        cache.read_at(ino, 1024, 1024).await.unwrap();
+        for _ in 0..40 {
+            if store.list_chunks_for_inode(ino, 1).unwrap().len() == 4 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(store.list_chunks_for_inode(ino, 1).unwrap().len(), 4);
+        let reqs_after_prefetch = media_requests(&srv).len();
+
+        // Reading prefetched chunks 2 and 3 hits local disk with zero extra HTTP calls.
+        let c2 = cache.read_at(ino, 2048, 1024).await.unwrap();
+        let c3 = cache.read_at(ino, 3072, 1024).await.unwrap();
+        assert_eq!(c2.len(), 1024);
+        assert_eq!(c3.len(), 1024);
+        assert_eq!(media_requests(&srv).len(), reqs_after_prefetch);
+    }
+
+    #[tokio::test]
+    async fn debounced_touches_flush_before_lru_eviction() {
+        let (_dir, srv, store, cache) = setup(1024, 0).await;
+        let ino1 = seed_node(&store, &srv.root_id(), "f1", "old.bin", 4096);
+        let ino2 = seed_node(&store, &srv.root_id(), "f2", "new.bin", 4096);
+
+        cache.read_at(ino1, 0, 1024).await.unwrap();
+        cache.read_at(ino2, 0, 1024).await.unwrap();
+        // Force older access timestamp on ino1 via pending flush and refresh ino2.
+        cache
+            .pending_chunk_touches
+            .lock()
+            .unwrap()
+            .insert((ino1, 1, 0), 100);
+        cache
+            .pending_chunk_touches
+            .lock()
+            .unwrap()
+            .insert((ino2, 1, 0), 200);
+
+        let (freed, count) = cache.prune_to(1024).await.unwrap();
+        assert_eq!(freed, 1024);
+        assert_eq!(count, 1);
+        assert!(store.list_chunks_for_inode(ino1, 1).unwrap().is_empty());
+        assert_eq!(store.list_chunks_for_inode(ino2, 1).unwrap().len(), 1);
     }
 }

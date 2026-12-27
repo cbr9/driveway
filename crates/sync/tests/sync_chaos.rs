@@ -359,3 +359,91 @@ async fn recursive_folder_pin_hydrates_and_survives_prune() {
     assert_eq!(stats.pinned_bytes, 3072);
     assert_eq!(stats.evictable_bytes, 0);
 }
+
+#[tokio::test]
+async fn atomic_editor_save_preserves_remote_id_and_updates_revision() {
+    let h = setup_harness(1024).await;
+    let root = h.srv.root_id();
+    h.srv.seed_file("doc-id-1", &root, "doc.txt", b"original".to_vec(), true);
+    h.engine.full_sync().await.unwrap();
+
+    let req = Request::default();
+    let created = h
+        .fs
+        .create(req, ROOT_INODE, OsStr::new(".doc.txt.tmp"), 0o644, libc::O_RDWR as u32)
+        .await
+        .unwrap();
+    h.fs.write(req, created.attr.ino, created.fh, 0, b"updated-via-atomic-save", 0, 0)
+        .await
+        .unwrap();
+    h.fs.flush(req, created.attr.ino, created.fh, 0).await.unwrap();
+    h.fs.release(req, created.attr.ino, created.fh, 0, 0, true)
+        .await
+        .unwrap();
+
+    h.fs.rename(
+        req,
+        ROOT_INODE,
+        OsStr::new(".doc.txt.tmp"),
+        ROOT_INODE,
+        OsStr::new("doc.txt"),
+    )
+    .await
+    .unwrap();
+
+    h.engine.drain_uploads().await.unwrap();
+
+    let remote = h.srv.get_file_by_name(&root, "doc.txt").expect("doc.txt should exist");
+    assert_eq!(remote.id, "doc-id-1");
+    assert!(!remote.trashed);
+    assert_eq!(remote.revision, 2);
+    assert_eq!(remote.content, b"updated-via-atomic-save");
+}
+
+#[tokio::test]
+async fn setattr_mtime_propagates_to_remote_and_emits_invalidations() {
+    let h = setup_harness(1024).await;
+    let root = h.srv.root_id();
+    h.srv.seed_file("m1", &root, "notes.md", b"hello".to_vec(), true);
+
+    let (inv_tx, mut inv_rx) = tokio::sync::mpsc::unbounded_channel();
+    h.engine.set_invalidation_sender(inv_tx);
+    h.engine.full_sync().await.unwrap();
+
+    let req = Request::default();
+    let node = h.store.resolve_path("/notes.md").unwrap().unwrap();
+    let target_mtime = 1_700_123_456i64;
+    let attr = fuse3::SetAttr {
+        mtime: Some(fuse3::Timestamp::new(target_mtime, 0)),
+        ..Default::default()
+    };
+    h.fs.setattr(req, node.inode, None, attr).await.unwrap();
+    h.engine.drain_uploads().await.unwrap();
+
+    let remote = h.srv.get_file_by_name(&root, "notes.md").unwrap();
+    assert_eq!(remote.modified_time.timestamp(), target_mtime);
+
+    // Clear initial sync invalidations then verify remote mutation + deletion emit events.
+    while inv_rx.try_recv().is_ok() {}
+    h.srv.mutate_remote_file("m1", b"changed".to_vec());
+    h.srv.remove_remote_file("m1");
+    h.engine.poll_once().await.unwrap();
+
+    let mut saw_inode = false;
+    let mut saw_delete = false;
+    while let Ok(ev) = inv_rx.try_recv() {
+        match ev {
+            drivevfs_core::model::CacheInvalidation::Inode(ino) if ino == node.inode => {
+                saw_inode = true;
+            }
+            drivevfs_core::model::CacheInvalidation::Delete { child, .. }
+                if child == node.inode =>
+            {
+                saw_delete = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_inode);
+    assert!(saw_delete);
+}

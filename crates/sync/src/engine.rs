@@ -14,9 +14,9 @@ use tracing::{debug, info, warn};
 use drivevfs_cache::BlockCache;
 use drivevfs_core::error::{CoreError, CoreResult};
 use drivevfs_core::model::{
-    ChangeEvent, ConflictResolution, ConflictStatus, LocalState, NodeKind, RemoteNode,
-    ResumableUploadInit, TransferDirection, TransferState, TransferStatus, UploadChunkResult,
-    UploadSession, ROOT_INODE,
+    CacheInvalidation, ChangeEvent, ConflictResolution, ConflictStatus, LocalState, NodeKind,
+    RemoteNode, ResumableUploadInit, TransferDirection, TransferState, TransferStatus,
+    UploadChunkResult, UploadSession, ROOT_INODE,
 };
 use drivevfs_gdrive::GDriveClient;
 use drivevfs_store::{ConflictCandidate, Store, UploadJob, UploadOpKind};
@@ -35,6 +35,7 @@ pub struct SyncEngine {
     client: Arc<GDriveClient>,
     sync_notify: Arc<Notify>,
     tracker: Arc<TransferTracker>,
+    invalidation_tx: std::sync::Mutex<Option<tokio::sync::mpsc::UnboundedSender<CacheInvalidation>>>,
 }
 
 impl SyncEngine {
@@ -63,6 +64,25 @@ impl SyncEngine {
             client,
             sync_notify,
             tracker,
+            invalidation_tx: std::sync::Mutex::new(None),
+        }
+    }
+
+    pub fn set_invalidation_sender(&self, tx: tokio::sync::mpsc::UnboundedSender<CacheInvalidation>) {
+        *self
+            .invalidation_tx
+            .lock()
+            .expect("invalidation_tx poisoned") = Some(tx);
+    }
+
+    fn emit_invalidation(&self, ev: CacheInvalidation) {
+        if let Some(tx) = self
+            .invalidation_tx
+            .lock()
+            .expect("invalidation_tx poisoned")
+            .as_ref()
+        {
+            let _ = tx.send(ev);
         }
     }
 
@@ -115,6 +135,10 @@ impl SyncEngine {
             }
             for (ino, new_gen) in report.generation_bumped_inodes {
                 self.cache.sweep_stale_generations(ino, new_gen).await?;
+                self.emit_invalidation(CacheInvalidation::Inode(ino));
+            }
+            for (parent, name) in report.invalidated_entries {
+                self.emit_invalidation(CacheInvalidation::Entry { parent, name });
             }
             page_token = page.next_page_token;
             if page_token.is_none() {
@@ -175,11 +199,23 @@ impl SyncEngine {
                 }
                 for (ino, new_gen) in report.generation_bumped_inodes {
                     self.cache.sweep_stale_generations(ino, new_gen).await?;
+                    self.emit_invalidation(CacheInvalidation::Inode(ino));
+                }
+                for (parent, name) in report.invalidated_entries {
+                    self.emit_invalidation(CacheInvalidation::Entry { parent, name });
                 }
                 pinned_to_refresh.extend(report.updated_pinned_inodes);
             }
             for rid in removes {
-                let _ = self.store.remove_remote_node(&rid)?;
+                if let Some(removed) = self.store.remove_remote_node_info(&rid)? {
+                    if let Some(parent) = removed.parent_inode {
+                        self.emit_invalidation(CacheInvalidation::Delete {
+                            parent,
+                            child: removed.inode,
+                            name: removed.display_name,
+                        });
+                    }
+                }
             }
 
             if let Some(nst) = page.new_start_page_token {
@@ -352,7 +388,7 @@ impl SyncEngine {
                     name: node.name.clone(),
                     mime_type: node.mime_type.clone(),
                     total_size,
-                    modified_time: Some(node.mtime),
+                    modified_time: payload.get("mtime").and_then(|v| v.as_i64()).or(Some(node.mtime)),
                 };
                 self.execute_resumable_upload(job, node.generation, &init, staging)
                     .await?;
@@ -413,10 +449,24 @@ impl SyncEngine {
                     name: node.name.clone(),
                     mime_type: node.mime_type.clone(),
                     total_size,
-                    modified_time: Some(node.mtime),
+                    modified_time: payload.get("mtime").and_then(|v| v.as_i64()).or(Some(node.mtime)),
                 };
                 self.execute_resumable_upload(job, node.generation, &init, staging)
                     .await?;
+                Ok(true)
+            }
+            UploadOpKind::UpdateMetadata => {
+                let remote_id = payload
+                    .get("remote_id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| CoreError::Other("missing remote_id".into()))?;
+                let mtime = payload
+                    .get("mtime")
+                    .and_then(|v| v.as_i64())
+                    .ok_or_else(|| CoreError::Other("missing mtime".into()))?;
+                let updated = self.client.update_mtime(remote_id, mtime).await?;
+                let _ = self.store.upsert_remote_nodes(&[updated])?;
+                self.store.complete_upload(job.id)?;
                 Ok(true)
             }
             UploadOpKind::RenameMove => {
@@ -797,6 +847,9 @@ impl SyncEngine {
                 tokio::select! {
                     _ = cancel.cancelled() => break,
                     _ = tick.tick() => {
+                        if let Err(e) = evictor.cache.flush_touches().await {
+                            warn!(account = %evictor.account_id, error = %e, "flush_touches failed");
+                        }
                         if let Err(e) = evictor.cache.evict_if_needed().await {
                             warn!(account = %evictor.account_id, error = %e, "eviction failed");
                         }

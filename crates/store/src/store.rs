@@ -90,6 +90,7 @@ pub enum UploadOpKind {
     CreateFolder,
     CreateFile,
     UpdateContent,
+    UpdateMetadata,
     RenameMove,
     Trash,
 }
@@ -100,6 +101,7 @@ impl UploadOpKind {
             Self::CreateFolder => "create_folder",
             Self::CreateFile => "create_file",
             Self::UpdateContent => "update_content",
+            Self::UpdateMetadata => "update_metadata",
             Self::RenameMove => "rename_move",
             Self::Trash => "trash",
         }
@@ -110,6 +112,7 @@ impl UploadOpKind {
             "create_folder" => Self::CreateFolder,
             "create_file" => Self::CreateFile,
             "update_content" => Self::UpdateContent,
+            "update_metadata" => Self::UpdateMetadata,
             "rename_move" => Self::RenameMove,
             "trash" => Self::Trash,
             _ => Self::UpdateContent,
@@ -149,6 +152,14 @@ pub struct UpsertReport {
     pub generation_bumped_inodes: Vec<(u64, u64)>, // (inode, new_generation)
     pub updated_pinned_inodes: Vec<u64>,
     pub conflicts: Vec<ConflictCandidate>,
+    pub invalidated_entries: Vec<(u64, String)>, // (parent_inode, display_name)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemovedNodeInfo {
+    pub inode: u64,
+    pub parent_inode: Option<u64>,
+    pub display_name: String,
 }
 
 #[derive(Clone)]
@@ -390,6 +401,7 @@ impl Store {
             .optional()
             .map_err(db_err)?;
         let mut affected_parents: BTreeSet<u64> = BTreeSet::new();
+        let mut invalidated_inodes: BTreeSet<u64> = BTreeSet::new();
 
         for node in nodes {
             if Some(node.remote_id.as_str()) == root_remote_id.as_deref() {
@@ -443,7 +455,18 @@ impl Store {
                     affected_parents.insert(np);
                 }
 
-                let temp_display = if ex.parent_inode != new_parent_inode || ex.name != node.name || ex.trashed != node.trashed {
+                let entry_changed = ex.parent_inode != new_parent_inode
+                    || ex.name != node.name
+                    || ex.trashed != node.trashed;
+                if entry_changed {
+                    if let Some(old_parent) = ex.parent_inode {
+                        report
+                            .invalidated_entries
+                            .push((old_parent, ex.display_name.clone()));
+                    }
+                    invalidated_inodes.insert(ex.inode);
+                }
+                let temp_display = if entry_changed {
                     format!("__drivevfs_tmp__{}", ex.inode)
                 } else {
                     ex.display_name.clone()
@@ -544,12 +567,25 @@ impl Store {
                     ],
                 )
                 .map_err(db_err)?;
+                invalidated_inodes.insert(inode);
                 report.upserted_count += 1;
             }
         }
 
         for parent_inode in affected_parents {
             recompute_sibling_names(&tx, parent_inode)?;
+        }
+        for ino in invalidated_inodes {
+            if let Ok(Some((Some(pi), dname))) = tx
+                .query_row(
+                    "SELECT parent_inode, display_name FROM nodes WHERE inode = ?1",
+                    params![ino as i64],
+                    |r| Ok((r.get::<_, Option<i64>>(0)?.map(|v| v as u64), r.get::<_, String>(1)?)),
+                )
+                .optional()
+            {
+                report.invalidated_entries.push((pi, dname));
+            }
         }
 
         tx.commit().map_err(db_err)?;
@@ -653,6 +689,10 @@ impl Store {
     }
 
     pub fn remove_remote_node(&self, remote_id: &str) -> CoreResult<Option<u64>> {
+        Ok(self.remove_remote_node_info(remote_id)?.map(|info| info.inode))
+    }
+
+    pub fn remove_remote_node_info(&self, remote_id: &str) -> CoreResult<Option<RemovedNodeInfo>> {
         let mut conn = self.lock();
         let tx = conn.transaction().map_err(db_err)?;
         let row = query_node_by_remote_id_tx(&tx, remote_id)?;
@@ -671,7 +711,11 @@ impl Store {
             recompute_sibling_names(&tx, pi)?;
         }
         tx.commit().map_err(db_err)?;
-        Ok(Some(node.inode))
+        Ok(Some(RemovedNodeInfo {
+            inode: node.inode,
+            parent_inode: node.parent_inode,
+            display_name: node.display_name,
+        }))
     }
 
     pub fn apply_remote_snapshot_keep_remote(&self, node: &RemoteNode) -> CoreResult<Option<u64>> {
@@ -842,6 +886,91 @@ impl Store {
         )
         .map_err(db_err)?;
         Ok(())
+    }
+
+    pub fn update_node_mtime(&self, inode: u64, mtime: i64) -> CoreResult<()> {
+        let conn = self.lock();
+        conn.execute(
+            "UPDATE nodes SET mtime = ?1 WHERE inode = ?2",
+            params![mtime, inode as i64],
+        )
+        .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub fn adopt_remote_identity_on_atomic_replace(
+        &self,
+        local_inode: u64,
+        replaced_inode: u64,
+        new_parent_inode: u64,
+        new_name: &str,
+    ) -> CoreResult<(NodeRow, Option<String>, Option<String>)> {
+        let now = Utc::now().timestamp();
+        let mut conn = self.lock();
+        let tx = conn.transaction().map_err(db_err)?;
+
+        let local = query_node_by_inode_conn(&tx, local_inode)?
+            .ok_or_else(|| CoreError::NotFound(format!("inode {local_inode}")))?;
+        let replaced = query_node_by_inode_conn(&tx, replaced_inode)?
+            .ok_or_else(|| CoreError::NotFound(format!("inode {replaced_inode}")))?;
+        let new_parent = query_node_by_inode_conn(&tx, new_parent_inode)?
+            .ok_or_else(|| CoreError::NotFound(format!("parent inode {new_parent_inode}")))?;
+
+        let detached_id = format!("replaced:{}:{}", replaced.inode, Uuid::new_v4().simple());
+        tx.execute(
+            "UPDATE nodes SET trashed = 1, remote_id = ?1 WHERE inode = ?2",
+            params![detached_id, replaced.inode as i64],
+        )
+        .map_err(db_err)?;
+
+        let clean_name = sanitize_name(new_name);
+        let temp_display = format!("__drivevfs_tmp__{local_inode}");
+        let pinned = local.pinned || replaced.pinned;
+        tx.execute(
+            "UPDATE nodes SET
+                remote_id = ?1,
+                parent_inode = ?2,
+                parent_remote_id = ?3,
+                drive_id = ?4,
+                name = ?5,
+                display_name = ?6,
+                revision_id = ?7,
+                pinned = ?8,
+                dirty = 1,
+                local_state = 'dirty',
+                ctime = ?9
+             WHERE inode = ?10",
+            params![
+                replaced.remote_id,
+                new_parent_inode as i64,
+                new_parent.remote_id,
+                new_parent.drive_id,
+                clean_name,
+                temp_display,
+                replaced.revision_id,
+                pinned as i64,
+                now,
+                local_inode as i64,
+            ],
+        )
+        .map_err(db_err)?;
+
+        let mut affected = BTreeSet::new();
+        if let Some(pi) = local.parent_inode {
+            affected.insert(pi);
+        }
+        if let Some(pi) = replaced.parent_inode {
+            affected.insert(pi);
+        }
+        affected.insert(new_parent_inode);
+        for pi in affected {
+            recompute_sibling_names(&tx, pi)?;
+        }
+
+        let updated = query_node_by_inode_conn(&tx, local_inode)?
+            .ok_or_else(|| CoreError::Other("adopted node vanished".into()))?;
+        tx.commit().map_err(db_err)?;
+        Ok((updated, replaced.revision_id, replaced.md5))
     }
 
     pub fn mark_dirty(
@@ -1072,6 +1201,40 @@ impl Store {
             params![now, inode as i64],
         )
         .map_err(db_err)?;
+        Ok(())
+    }
+
+    pub fn flush_touches(
+        &self,
+        chunk_touches: &[(u64, u64, u64, i64)],
+        node_touches: &[(u64, i64)],
+    ) -> CoreResult<()> {
+        if chunk_touches.is_empty() && node_touches.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.lock();
+        let tx = conn.transaction().map_err(db_err)?;
+        {
+            let mut stmt = tx
+                .prepare(
+                    "UPDATE cache_chunks SET last_accessed_at = ?1
+                     WHERE inode = ?2 AND generation = ?3 AND chunk_index = ?4",
+                )
+                .map_err(db_err)?;
+            for &(inode, generation, chunk_index, now) in chunk_touches {
+                stmt.execute(params![now, inode as i64, generation as i64, chunk_index as i64])
+                    .map_err(db_err)?;
+            }
+        }
+        {
+            let mut stmt = tx
+                .prepare("UPDATE nodes SET last_accessed_at = ?1 WHERE inode = ?2")
+                .map_err(db_err)?;
+            for &(inode, now) in node_touches {
+                stmt.execute(params![now, inode as i64]).map_err(db_err)?;
+            }
+        }
+        tx.commit().map_err(db_err)?;
         Ok(())
     }
 
