@@ -66,11 +66,13 @@ driveway/
 
 ## Key Features
 
-- **On-demand `fuse3` mount with streaming read-ahead:** Reads only touched 512 KiB chunks via HTTP `Range` requests with singleflight coalescing, sequential read-ahead prefetching, `spawn_blocking` offloaded disk/DB I/O, debounced LRU timestamps, and kernel FUSE cache invalidation (`inval_inode`/`inval_entry`/`delete`) on remote changes.
-- **Multi-DE GTK4 / `libadwaita` UI + smart tray:** Responsive `AdwNavigationSplitView` that collapses automatically at narrow tiling widths (`<= 680sp`), Wayland `app_id` matching (`dev.driveway.Gui`), bottom account switcher + in-app Google Sign-In dialog, portal-backed `"Move…"` folder chooser, `"Deletions"` confirmation tab, conflict local preview expander, keyboard shortcuts (`Ctrl+F`, `Alt+Left`, `Ctrl+R`/`F5`), persisted color scheme, desktop notifications, and a `ksni` StatusNotifierItem tray that only hides-on-close when a tray host is active.
+- **On-demand `fuse3` mount with streaming read-ahead:** Reads only touched 512 KiB chunks via HTTP `Range` requests with singleflight coalescing, sequential read-ahead prefetching, `spawn_blocking` offloaded disk/DB I/O, debounced LRU timestamps, accurate `du` block counts, real `statfs` Drive quota & node counts, `user.driveway.*` extended attributes (`state`, `pinned`, `dirty`, `remote_id`, `cached_bytes`), automatic MIME type inference on upload, and kernel FUSE cache invalidation (`inval_inode`/`inval_entry`/`delete`) on remote changes.
+- **Multi-DE GTK4 / `libadwaita` UI + smart tray:** Responsive `AdwNavigationSplitView` that collapses automatically at narrow tiling widths (`<= 680sp`), Wayland `app_id` matching (`dev.driveway.Gui`), bottom account switcher + in-app Google Sign-In dialog, one-click OAuth re-auth banner & desktop notification on expired sessions, Drive Web UI buttons (header My Drive, breadcrumb current folder, per-row folder/file web previewer), global Drive search (`Ctrl+Shift+F` / **All Drive** toggle), File Details dialog (checksums, cached bytes, copy Drive link), per-folder Backup Editor dialog, expanded Settings (Sign Out, Sync & Behavior toggles, bandwidth limits), portal-backed `"Move…"` folder chooser, `"Deletions"` confirmation tab, conflict local preview expander, keyboard shortcuts (`Ctrl+F`, `Ctrl+Shift+F`, `Alt+Left`, `Ctrl+R`/`F5`), persisted color scheme, and a `ksni` StatusNotifierItem tray (with **Open My Drive on Web** and **Back Up Folders Now**) that only hides-on-close when a tray host is active.
+- **Waybar & status-bar integration:** `driveway status --waybar` emits Waybar-ready JSON (`text`, `tooltip`, `class`) with live syncing, offline, paused, conflict, deletion, and sign-in-required states.
 - **Safe deletion confirmation & offline-added file ingestion:** Files added into the mount directory while `drivewayd` is stopped are ingested before FUSE mounts and queued for upload. Deleting synced files/folders while mounted pauses remote removal in a `pending_deletions` queue until you explicitly choose **Delete from Drive** or **Restore**.
 - **Easy folder relocation:** Move an account's Google Drive mount folder anytime via Settings → **Move…** or `driveway move-folder <PATH>`, which unmounts cleanly, relocates any local files, persists `config.toml`, and remounts.
-- **Individual local folder backups:** Back up any local folders outside the FUSE mount (such as `~/Documents` or `~/Pictures`) straight into `/Backups/<hostname>/<FolderName>` in **My Drive**, keeping the originals untouched on local disk.
+- **Individual local folder backups with `inotify` & excludes:** Back up any local folders outside the FUSE mount (such as `~/Documents` or `~/Pictures`) straight into `/Backups/<hostname>/<FolderName>` in **My Drive**, keeping originals untouched on local disk. Uses a safe Linux `inotify` watcher (with periodic fallback scan) for near-instant uploads and `.gitignore`-style exclude glob patterns editable in the GUI or CLI.
+- **D-Bus sleep/network wake, bandwidth throttling & concurrent uploads:** `drivewayd` listens on system D-Bus (`login1.Manager.PrepareForSleep` and `NetworkManager.StateChanged`) via `zbus` to resync immediately on wake or reconnect, enforces optional async token-bucket upload/download bandwidth limits (`KiB/s`), and uploads independent dirty files concurrently.
 - **100% safe Rust:** All 11 workspace crates build with `[workspace.lints.rust] unsafe_code = "forbid"` and zero `unsafe` blocks in `driveway`.
 - **Deterministic duplicate handling:** Google Drive allows duplicate sibling names; `driveway` disambiguates deterministically by `(created_at, remote_id)` while preserving file extensions and `.desktop` suffixes.
 - **Google Docs / Sheets / Slides stubs:** Exposed as read-only `.desktop` link entries synthesized in memory (0 network requests on read), with one-click `"Open in Google Drive"` links across synced items.
@@ -94,9 +96,10 @@ Your Google Drive mount directory is backed by a virtual `fuse3` filesystem rath
 Google Drive's REST API v3 does **not** allow third-party apps to create device entries inside Google's private **Computers** tab (reserved for the official Windows/macOS client). Instead, `driveway` backs up any individual local folders you choose directly into **`/Backups/<hostname>/<FolderName>`** in **My Drive**:
 
 - Your original local folders stay **untouched on disk** completely outside the FUSE mount.
-- Periodic scans use `(size, mtime)` fast paths and streaming MD5 checks to upload only new or modified files.
-- Backups are **additive by default** (stopping a backup or deleting a local file preserves the cloud copy); pass `--mirror-deletions` on the CLI if you want local deletions routed into the deletion confirmation queue / Drive trash.
-- Add or manage backups in the GUI **Backups** tab (**Add Local Folder…**, toggle switch, **Back Up Now**) or via `driveway backup`.
+- A safe Linux `inotify` watcher triggers debounced backups on file changes, with a 300-second fallback scan using `(size, mtime)` fast paths and streaming MD5 checks to upload only new or modified files.
+- Supports `.gitignore`-style exclude glob patterns (e.g., `target/`, `node_modules/`, `*.tmp`) via `--exclude` on the CLI or the **Edit** button in the GUI **Backups** tab.
+- Backups are **additive by default** (stopping a backup or deleting a local file preserves the cloud copy); pass `--mirror-deletions` on the CLI or toggle it in the editor dialog if you want local deletions routed into the deletion confirmation queue / Drive trash.
+- Add or manage backups in the GUI **Backups** tab (**Add Local Folder…**, Edit button, toggle switch, **Back Up Now**) or via `driveway backup`.
 
 ## Moving the Folder, Offline-Added Files & Deletion Confirmation
 
@@ -120,7 +123,7 @@ window-rule {
 ```
 
 - **Folder picker portal:** Install `xdg-desktop-portal-gtk` alongside your compositor portal so the **Move…** folder dialog opens natively.
-- **Keyboard & terminal workflow:** Open any synced file or your mount folder straight from a terminal or launcher via `driveway open <PATH>`.
+- **Keyboard, terminal & Waybar workflow:** Search across Google Drive with `driveway search <QUERY>`, open any synced file, virtual folder, or your mount folder straight from a terminal or launcher via `driveway open [PATH]` (defaults to `/`), and poll live status JSON in Waybar via `driveway status --waybar`.
 
 ## Building & Installing
 
@@ -232,11 +235,13 @@ driveway-gui --no-tray    # Window only
 ```text
 driveway login --client-id <ID> [--client-secret <SECRET>] [--mount <PATH>] [--account <ID>] [--file-keyring]
 driveway logout [--account <ID>]
-driveway status [--account <ID>] [--json]
+driveway status [--account <ID>] [--waybar] [--json]
 driveway ls [PATH] [--account <ID>] [--json]
+driveway search <QUERY> [--limit <N>] [--account <ID>] [--json]
 driveway open [PATH] [--account <ID>]
 driveway backup list [--account <ID>] [--json]
-driveway backup add <LOCAL_PATH> [--remote-path <PATH>] [--mirror-deletions] [--account <ID>]
+driveway backup add <LOCAL_PATH> [--remote-path <PATH>] [--mirror-deletions] [--exclude <PATTERN>]... [--account <ID>]
+driveway backup update <BACKUP_ID> [--remote-path <PATH>] [--mirror-deletions <true|false>] [--exclude <PATTERN>]... [--account <ID>]
 driveway backup remove <BACKUP_ID> [--account <ID>]
 driveway backup enable <BACKUP_ID> [--account <ID>]
 driveway backup disable <BACKUP_ID> [--account <ID>]
