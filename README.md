@@ -132,16 +132,16 @@ GitHub Actions (`.github/workflows/release.yml`) compiles native `x86_64-linux` 
 - `packages.<sys>.driveway-src`: builds directly from local source (`Cargo.lock`). Use this before pushing a tagged GitHub Release (or while `release.nix` still holds placeholder hashes).
 - `devShells.<sys>.default`: full Rust + GTK4 + `libadwaita` + `fuse3` development shell.
 
-> **Note:** `release.nix` ships with `OWNER/driveway` and placeholder SRI hashes until you publish a tagged release (e.g. `v0.1.0`) on GitHub, then run:
+> **Note:** `release.nix` ships with placeholder SRI hashes until you publish a tagged release (e.g. `v0.1.0`) on GitHub, then run:
 > ```bash
-> ./scripts/update-release-nix.sh <owner/repo> v0.1.0
+> ./scripts/update-release-nix.sh cbr9/driveway v0.1.0
 > ```
 
 Example flake / Home Manager usage:
 
 ```nix
 {
-  inputs.driveway.url = "github:<owner>/driveway";
+  inputs.driveway.url = "github:cbr9/driveway";
 
   outputs = { home-manager, driveway, ... }: {
     homeConfigurations.user = home-manager.lib.homeManagerConfiguration {
