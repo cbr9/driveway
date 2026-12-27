@@ -2,6 +2,27 @@
 
 A 100% Rust Linux **Files On-Demand** client for Google Drive built on async `fuse3`, SQLite (WAL), HTTP `Range` chunk caching, resumable writeback uploads, a Unix domain socket IPC layer, a thin CLI, and a native GNOME **GTK4 + `libadwaita`** desktop UI with a `ksni` StatusNotifierItem tray—zero file manager extensions required.
 
+## Screenshots
+
+Native GNOME GTK4 / `libadwaita` UI captured against a demo IPC daemon (regenerate with `cargo run -p drivevfs-gui --example capture_screenshots` under a Wayland compositor):
+
+### Files Browser (Dark & Light)
+
+![drivevfs Files browser in dark mode](docs/screenshots/files-dark.png)
+![drivevfs Files browser in light mode](docs/screenshots/files-light.png)
+
+### Transfer Activity
+
+![drivevfs Transfer Activity view](docs/screenshots/activity-dark.png)
+
+### 3-Way Conflict Resolution
+
+![drivevfs Conflict resolution view](docs/screenshots/conflicts-dark.png)
+
+### Google Account & Cache Settings
+
+![drivevfs Account and cache settings view](docs/screenshots/settings-dark.png)
+
 ## Architecture & Workspace Layout
 
 ```text

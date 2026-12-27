@@ -139,6 +139,105 @@ pub fn run(socket_path: PathBuf) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+pub struct ScreenshotSpec {
+    pub tab: Tab,
+    pub theme: ThemePreference,
+    pub output_path: PathBuf,
+}
+
+/// Renders the real GTK4/libadwaita window offscreen via `WidgetPaintable` + `CairoRenderer`
+/// for each requested `(tab, theme)` pair and writes PNG files.
+pub fn capture_screenshots(
+    socket_path: PathBuf,
+    specs: Vec<ScreenshotSpec>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::time::Duration;
+
+    let rt = Arc::new(tokio::runtime::Runtime::new()?);
+    let app = adw::Application::builder()
+        .application_id("dev.drivevfs.Gui.Screenshot")
+        .build();
+    let capture_error: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(None));
+    let pending_specs: Rc<RefCell<Option<Vec<ScreenshotSpec>>>> =
+        Rc::new(RefCell::new(Some(specs)));
+
+    let err_slot = capture_error.clone();
+    app.connect_activate(move |app| {
+        let Some(specs) = pending_specs.borrow_mut().take() else {
+            return;
+        };
+        load_css();
+        let (window, ctrl) = build_ui(app, socket_path.clone(), rt.clone());
+        ctrl.widgets
+            .stack
+            .set_transition_type(gtk::StackTransitionType::None);
+        ctrl.widgets
+            .files_inner_stack
+            .set_transition_type(gtk::StackTransitionType::None);
+        ctrl.widgets
+            .activity_inner_stack
+            .set_transition_type(gtk::StackTransitionType::None);
+        ctrl.widgets
+            .conflicts_inner_stack
+            .set_transition_type(gtk::StackTransitionType::None);
+
+        let app_handle = app.clone();
+        let err_ref = err_slot.clone();
+        glib::spawn_future_local(async move {
+            // Wait for initial IPC refresh and first Wayland layout pass.
+            glib::timeout_future(Duration::from_millis(700)).await;
+
+            for spec in specs {
+                handle_message(&ctrl, Message::SetTheme(spec.theme));
+                handle_message(&ctrl, Message::SwitchTab(spec.tab));
+                glib::timeout_future(Duration::from_millis(450)).await;
+
+                if let Err(e) = snapshot_window_to_png(&window, &spec.output_path) {
+                    *err_ref.borrow_mut() = Some(format!(
+                        "failed capturing {:?}: {e}",
+                        spec.output_path
+                    ));
+                    break;
+                }
+                tracing::info!(path = ?spec.output_path, "captured screenshot");
+            }
+            app_handle.quit();
+        });
+    });
+
+    app.run_with_args::<&str>(&[]);
+    if let Some(err) = capture_error.borrow_mut().take() {
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+fn snapshot_window_to_png(
+    window: &adw::ApplicationWindow,
+    output_path: &std::path::Path,
+) -> Result<(), String> {
+    let w = window.width().max(1080) as f64;
+    let h = window.height().max(700) as f64;
+    let paintable = gtk::WidgetPaintable::new(Some(window));
+    let snapshot = gtk::Snapshot::new();
+    paintable.snapshot(&snapshot, w, h);
+    let node = snapshot
+        .to_node()
+        .ok_or_else(|| "window snapshot produced no render node".to_string())?;
+
+    let renderer = gtk::gsk::CairoRenderer::new();
+    renderer
+        .realize_for_display(&gtk::prelude::WidgetExt::display(window))
+        .map_err(|e| format!("renderer realize failed: {e}"))?;
+    let viewport = gtk::graphene::Rect::new(0.0, 0.0, w as f32, h as f32);
+    let texture = renderer.render_texture(&node, Some(&viewport));
+    let save_res = texture
+        .save_to_png(output_path)
+        .map_err(|e| format!("save_to_png failed: {e}"));
+    renderer.unrealize();
+    save_res
+}
+
 fn load_css() {
     if let Some(display) = gdk::Display::default() {
         let provider = gtk::CssProvider::new();
@@ -155,7 +254,7 @@ fn build_ui(
     app: &adw::Application,
     socket_path: PathBuf,
     rt: Arc<tokio::runtime::Runtime>,
-) {
+) -> (adw::ApplicationWindow, Rc<Controller>) {
     let (tx, rx) = async_channel::unbounded::<Message>();
 
     // --- Sidebar ---
@@ -328,6 +427,7 @@ fn build_ui(
 
     let files_list = gtk::ListBox::builder()
         .selection_mode(gtk::SelectionMode::None)
+        .valign(gtk::Align::Start)
         .css_classes(["boxed-list"])
         .build();
     let files_clamp = adw::Clamp::builder()
@@ -754,6 +854,7 @@ fn build_ui(
     render(&ctrl);
     refresh_all(&ctrl);
     window.present();
+    (window, ctrl)
 }
 
 fn make_nav_row(icon_name: &str, label: &str, badge: Option<&gtk::Label>) -> gtk::ListBoxRow {
@@ -1022,6 +1123,13 @@ fn render(ctrl: &Rc<Controller>) {
     let w = &ctrl.widgets;
 
     // Header & stack
+    let tab_index = Tab::ALL
+        .iter()
+        .position(|t| *t == st.tab)
+        .unwrap_or(0) as i32;
+    if let Some(row) = w.sidebar_list.row_at_index(tab_index) {
+        w.sidebar_list.select_row(Some(&row));
+    }
     w.content_title.set_title(st.tab.title());
     let subtitle = match st.tab {
         Tab::Files => st.current_path.as_str(),

@@ -617,6 +617,7 @@ name = "drivevfs-gui"
 version = "0.1.0"
 dependencies = [
  "async-channel",
+ "async-trait",
  "chrono",
  "clap",
  "drivevfs-core",
@@ -624,7 +625,9 @@ dependencies = [
  "gtk4",
  "ksni",
  "libadwaita",
+ "tempfile",
  "tokio",
+ "tokio-util",
  "tracing",
  "tracing-subscriber",
 ]
