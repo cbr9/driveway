@@ -160,7 +160,7 @@ fn build_ui(
 
     // --- Sidebar ---
     let sidebar_header = adw::HeaderBar::builder()
-        .title_widget(&adw::WindowTitle::new("drivevfs", "On-Demand Drive"))
+        .title_widget(&adw::WindowTitle::new("drivevfs", "Google Drive"))
         .build();
 
     let account_model = gtk::StringList::new(&[]);
@@ -239,7 +239,7 @@ fn build_ui(
     let content_title = adw::WindowTitle::new("Files", "/");
     let open_folder_btn = gtk::Button::builder()
         .icon_name("folder-open-symbolic")
-        .tooltip_text("Open Drive Folder")
+        .tooltip_text("Open Google Drive Folder")
         .sensitive(false)
         .build();
     let sync_btn = gtk::Button::builder()
@@ -434,7 +434,7 @@ fn build_ui(
     settings_page.add(&appearance_group);
 
     let account_group = adw::PreferencesGroup::builder()
-        .title("Account &amp; Mount")
+        .title("Google Account &amp; Mount")
         .build();
     let account_email_row = plain_action_row("Email", "—");
     let account_mount_row = plain_action_row("Mount Point", "—");
@@ -444,7 +444,7 @@ fn build_ui(
         .build();
     account_mount_row.add_suffix(&mount_open_btn);
     let account_status_row = plain_action_row("Sync Status", "Offline");
-    let account_quota_row = plain_action_row("Cloud Storage", "—");
+    let account_quota_row = plain_action_row("Google Drive Storage", "—");
     account_group.add(&account_email_row);
     account_group.add(&account_mount_row);
     account_group.add(&account_status_row);

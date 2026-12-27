@@ -519,10 +519,11 @@ dependencies = [
 name = "drivevfs-cache"
 version = "0.1.0"
 dependencies = [
- "async-trait",
  "bytes",
  "chrono",
  "drivevfs-core",
+ "drivevfs-gdrive",
+ "drivevfs-mock-gdrive",
  "drivevfs-store",
  "md5",
  "tempfile",
@@ -539,9 +540,9 @@ dependencies = [
  "clap",
  "drivevfs-core",
  "drivevfs-daemon",
+ "drivevfs-gdrive",
  "drivevfs-ipc",
  "drivevfs-mock-gdrive",
- "drivevfs-provider-gdrive",
  "serde_json",
  "tempfile",
  "tokio",
@@ -573,9 +574,9 @@ dependencies = [
  "clap",
  "drivevfs-cache",
  "drivevfs-core",
+ "drivevfs-gdrive",
  "drivevfs-ipc",
  "drivevfs-mock-gdrive",
- "drivevfs-provider-gdrive",
  "drivevfs-store",
  "drivevfs-sync",
  "drivevfs-vfs",
@@ -586,6 +587,29 @@ dependencies = [
  "tokio-util",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "drivevfs-gdrive"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64 0.22.1",
+ "bytes",
+ "chrono",
+ "drivevfs-core",
+ "drivevfs-mock-gdrive",
+ "md5",
+ "oo7",
+ "rand 0.9.5",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tracing",
+ "url",
 ]
 
 [[package]]
@@ -635,29 +659,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "drivevfs-provider-gdrive"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "base64 0.22.1",
- "bytes",
- "chrono",
- "drivevfs-core",
- "drivevfs-mock-gdrive",
- "md5",
- "oo7",
- "rand 0.9.5",
- "reqwest",
- "rustls",
- "serde",
- "serde_json",
- "sha2",
- "tokio",
- "tracing",
- "url",
-]
-
-[[package]]
 name = "drivevfs-store"
 version = "0.1.0"
 dependencies = [
@@ -678,8 +679,8 @@ dependencies = [
  "chrono",
  "drivevfs-cache",
  "drivevfs-core",
+ "drivevfs-gdrive",
  "drivevfs-mock-gdrive",
- "drivevfs-provider-gdrive",
  "drivevfs-store",
  "drivevfs-vfs",
  "fuse3",
@@ -701,8 +702,8 @@ dependencies = [
  "chrono",
  "drivevfs-cache",
  "drivevfs-core",
+ "drivevfs-gdrive",
  "drivevfs-mock-gdrive",
- "drivevfs-provider-gdrive",
  "drivevfs-store",
  "fuse3",
  "futures-util",

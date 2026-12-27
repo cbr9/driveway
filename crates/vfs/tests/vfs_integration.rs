@@ -8,11 +8,10 @@ use drivevfs_core::gdoc::GOOGLE_DOC_MIME;
 use drivevfs_core::model::{
     OAuthTokens, ROOT_INODE, SHARED_DRIVES_DIR_NAME, SHARED_WITH_ME_DIR_NAME,
 };
-use drivevfs_core::provider::CloudProvider;
-use drivevfs_mock_gdrive::MockGDriveServer;
-use drivevfs_provider_gdrive::{
-    build_http_client_for_url, GDriveProvider, RetryPolicy, TokenManager,
+use drivevfs_gdrive::{
+    build_http_client_for_url, GDriveClient, RetryPolicy, TokenManager,
 };
+use drivevfs_mock_gdrive::MockGDriveServer;
 use drivevfs_store::{Store, UploadOpKind};
 use drivevfs_vfs::DriveFs;
 use fuse3::raw::{Filesystem, Request};
@@ -51,7 +50,7 @@ async fn setup_vfs() -> (
         "acc1".into(),
         creds,
     ));
-    let provider: Arc<dyn CloudProvider> = Arc::new(GDriveProvider::new(
+    let client = Arc::new(GDriveClient::new(
         http,
         srv.base_url(),
         tokens,
@@ -78,7 +77,7 @@ async fn setup_vfs() -> (
     );
     srv.seed_shortcut("sc1", &root, "big-link", "big1");
 
-    let page = provider.list_all_files(None).await.unwrap();
+    let page = client.list_all_files(None).await.unwrap();
     store.upsert_remote_nodes(&page.files).unwrap();
     store.relink_orphans().unwrap();
     srv.clear_requests();
@@ -90,7 +89,7 @@ async fn setup_vfs() -> (
             1024 * 100,
             1024 * 50,
             store.clone(),
-            provider,
+            client,
         )
         .unwrap(),
     );

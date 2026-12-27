@@ -9,7 +9,7 @@ use drivevfs_core::config::{
 use drivevfs_core::credentials::{CredentialStore, FileCredentialStore};
 use drivevfs_core::model::ConflictResolution;
 use drivevfs_ipc::IpcClient;
-use drivevfs_provider_gdrive::{
+use drivevfs_gdrive::{
     build_http_client_for_url, run_pkce_loopback_login, KeyringCredentialStore,
 };
 
@@ -186,7 +186,6 @@ pub async fn run_cli(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
             cfg.upsert_account(AccountConfig {
                 id: account.clone(),
                 email: String::new(),
-                provider: "gdrive".into(),
                 mount_point: mount_point.clone(),
                 oauth_client_id: client_id,
                 oauth_client_secret: client_secret,

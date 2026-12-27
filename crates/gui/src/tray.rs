@@ -172,7 +172,7 @@ impl Tray for DriveTray {
             let mnt_path = mnt.clone();
             items.push(
                 StandardItem {
-                    label: "Open Drive Folder".into(),
+                    label: "Open Google Drive Folder".into(),
                     activate: Box::new(move |_| {
                         let _ = std::process::Command::new("xdg-open").arg(&mnt_path).spawn();
                     }),

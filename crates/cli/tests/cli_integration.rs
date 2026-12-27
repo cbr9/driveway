@@ -9,7 +9,7 @@ use drivevfs_core::model::OAuthTokens;
 use drivevfs_daemon::DaemonController;
 use drivevfs_ipc::IpcServer;
 use drivevfs_mock_gdrive::MockGDriveServer;
-use drivevfs_provider_gdrive::RetryPolicy;
+use drivevfs_gdrive::RetryPolicy;
 use tokio_util::sync::CancellationToken;
 
 #[test]
@@ -60,7 +60,6 @@ async fn cli_commands_drive_live_daemon() {
         accounts: vec![AccountConfig {
             id: "acc1".into(),
             email: "u@example.com".into(),
-            provider: "gdrive".into(),
             mount_point: dir.path().join("mnt"),
             oauth_client_id: "cid".into(),
             oauth_client_secret: None,

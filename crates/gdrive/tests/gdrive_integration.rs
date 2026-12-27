@@ -7,13 +7,12 @@ use drivevfs_core::gdoc::GOOGLE_DOC_MIME;
 use drivevfs_core::model::{
     ChangeEvent, NodeKind, OAuthTokens, ResumableUploadInit, UploadChunkResult,
 };
-use drivevfs_core::provider::CloudProvider;
-use drivevfs_mock_gdrive::MockGDriveServer;
-use drivevfs_provider_gdrive::{
-    build_http_client_for_url, GDriveProvider, RetryPolicy, TokenManager,
+use drivevfs_gdrive::{
+    build_http_client_for_url, GDriveClient, RetryPolicy, TokenManager,
 };
+use drivevfs_mock_gdrive::MockGDriveServer;
 
-async fn setup_provider(srv: &MockGDriveServer) -> (GDriveProvider, Arc<MemoryCredentialStore>) {
+async fn setup_client(srv: &MockGDriveServer) -> (GDriveClient, Arc<MemoryCredentialStore>) {
     let creds = Arc::new(MemoryCredentialStore::new());
     creds
         .save_tokens(
@@ -35,8 +34,8 @@ async fn setup_provider(srv: &MockGDriveServer) -> (GDriveProvider, Arc<MemoryCr
         "acc1".into(),
         creds.clone(),
     ));
-    let provider = GDriveProvider::new(http, srv.base_url(), tokens, RetryPolicy::fast_for_tests());
-    (provider, creds)
+    let client = GDriveClient::new(http, srv.base_url(), tokens, RetryPolicy::fast_for_tests());
+    (client, creds)
 }
 
 #[tokio::test]
@@ -49,16 +48,16 @@ async fn full_listing_changes_and_special_node_types() {
     srv.seed_shortcut("s1", &root, "link-to-f1", "f1");
     srv.seed_shared_with_me("swm1", "shared.txt", b"hi".to_vec(), false);
 
-    let (provider, _) = setup_provider(&srv).await;
-    let about = provider.get_about().await.unwrap();
+    let (client, _) = setup_client(&srv).await;
+    let about = client.get_about().await.unwrap();
     assert_eq!(about.root_remote_id, root);
 
-    let drives = provider.list_shared_drives().await.unwrap();
+    let drives = client.list_shared_drives().await.unwrap();
     assert_eq!(drives.len(), 1);
     assert_eq!(drives[0].name, "Team Engineering");
 
-    let token = provider.fetch_start_page_token().await.unwrap();
-    let page = provider.list_all_files(None).await.unwrap();
+    let token = client.fetch_start_page_token().await.unwrap();
+    let page = client.list_all_files(None).await.unwrap();
     assert_eq!(page.files.len(), 4);
 
     let gdoc = page.files.iter().find(|f| f.remote_id == "g1").unwrap();
@@ -71,13 +70,13 @@ async fn full_listing_changes_and_special_node_types() {
     assert!(!swm.can_edit);
 
     // Range GET
-    let slice = provider.get_range("f1", 4, 9).await.unwrap();
+    let slice = client.get_range("f1", 4, 9).await.unwrap();
     assert_eq!(slice.as_ref(), b"456789");
 
     // Changes tracking
     srv.mutate_remote_file("f1", b"changed!".to_vec());
     srv.remove_remote_file("swm1");
-    let chg = provider.list_changes(&token).await.unwrap();
+    let chg = client.list_changes(&token).await.unwrap();
     assert_eq!(chg.changes.len(), 2);
     assert!(matches!(&chg.changes[0], ChangeEvent::Upsert(n) if n.remote_id == "f1"));
     assert!(matches!(&chg.changes[1], ChangeEvent::Remove { remote_id } if remote_id == "swm1"));
@@ -88,10 +87,10 @@ async fn full_listing_changes_and_special_node_types() {
 async fn resumable_upload_recovers_after_mid_upload_drop() {
     let srv = MockGDriveServer::start().await;
     let root = srv.root_id();
-    let (provider, _) = setup_provider(&srv).await;
+    let (client, _) = setup_client(&srv).await;
 
     let payload = b"AAAABBBBCCCC".to_vec(); // 12 bytes in 4-byte chunks
-    let sess = provider
+    let sess = client
         .start_resumable_upload(&ResumableUploadInit {
             remote_id: None,
             parent_remote_id: root.clone(),
@@ -104,28 +103,28 @@ async fn resumable_upload_recovers_after_mid_upload_drop() {
 
     // First chunk succeeds; second chunk drops with 503
     srv.inject_upload_drop_after_chunks(1);
-    let r1 = provider
+    let r1 = client
         .upload_chunk(&sess, 0, 12, Bytes::copy_from_slice(&payload[0..4]))
         .await
         .unwrap();
     assert!(matches!(r1, UploadChunkResult::InProgress { next_offset: 4 }));
 
-    let r2_err = provider
+    let r2_err = client
         .upload_chunk(&sess, 4, 12, Bytes::copy_from_slice(&payload[4..8]))
         .await;
     assert!(r2_err.is_err());
 
     // Recover using 308 offset query
-    let off = provider.query_upload_offset(&sess, 12).await.unwrap();
+    let off = client.query_upload_offset(&sess, 12).await.unwrap();
     assert!(matches!(off, UploadChunkResult::InProgress { next_offset: 4 }));
 
-    let r2 = provider
+    let r2 = client
         .upload_chunk(&sess, 4, 12, Bytes::copy_from_slice(&payload[4..8]))
         .await
         .unwrap();
     assert!(matches!(r2, UploadChunkResult::InProgress { next_offset: 8 }));
 
-    let r3 = provider
+    let r3 = client
         .upload_chunk(&sess, 8, 12, Bytes::copy_from_slice(&payload[8..12]))
         .await
         .unwrap();
@@ -146,8 +145,8 @@ async fn retries_on_429_and_refreshes_on_401() {
     srv.set_refreshed_token("valid-after-refresh");
     srv.inject_status_on_next("/drive/v3/about", 429, Some(0), 2);
 
-    let (provider, creds) = setup_provider(&srv).await;
-    let about = provider.get_about().await.unwrap();
+    let (client, creds) = setup_client(&srv).await;
+    let about = client.get_about().await.unwrap();
     assert_eq!(about.root_remote_id, srv.root_id());
 
     let updated = creds.load_tokens("acc1").await.unwrap().unwrap();

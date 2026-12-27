@@ -5,7 +5,7 @@ members = [
     "crates/store",
     "crates/cache",
     "crates/mock-gdrive",
-    "crates/provider-gdrive",
+    "crates/gdrive",
     "crates/vfs",
     "crates/sync",
     "crates/ipc",
@@ -58,7 +58,7 @@ drivevfs-core = { path = "crates/core" }
 drivevfs-store = { path = "crates/store" }
 drivevfs-cache = { path = "crates/cache" }
 drivevfs-mock-gdrive = { path = "crates/mock-gdrive" }
-drivevfs-provider-gdrive = { path = "crates/provider-gdrive" }
+drivevfs-gdrive = { path = "crates/gdrive" }
 drivevfs-vfs = { path = "crates/vfs" }
 drivevfs-sync = { path = "crates/sync" }
 drivevfs-ipc = { path = "crates/ipc" }

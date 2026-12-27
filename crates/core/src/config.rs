@@ -18,8 +18,6 @@ pub struct AccountConfig {
     pub id: String,
     #[serde(default)]
     pub email: String,
-    #[serde(default = "default_provider")]
-    pub provider: String,
     pub mount_point: PathBuf,
     pub oauth_client_id: String,
     #[serde(default)]
@@ -36,10 +34,6 @@ pub struct AccountConfig {
     pub read_only: bool,
     #[serde(default)]
     pub use_file_keyring: bool,
-}
-
-fn default_provider() -> String {
-    "gdrive".to_string()
 }
 
 fn default_api_base_url() -> String {
@@ -227,7 +221,6 @@ mod tests {
         cfg.upsert_account(AccountConfig {
             id: "personal".into(),
             email: "me@example.com".into(),
-            provider: "gdrive".into(),
             mount_point: dir.path().join("mnt"),
             oauth_client_id: "client-id.apps.googleusercontent.com".into(),
             oauth_client_secret: Some("secret".into()),

@@ -7,11 +7,11 @@ A 100% Rust Linux **Files On-Demand** client for Google Drive built on async `fu
 ```text
 drivevfs/
 ├── crates/
-│   ├── core/             # CloudProvider & CredentialStore traits, domain models, config, disambiguation, .desktop stubs
+│   ├── core/             # CredentialStore trait, Google Drive domain models, config, disambiguation, .desktop stubs
 │   ├── store/            # SQLite WAL metadata mirror, stable inode allocation, upload queue, conflicts table
 │   ├── cache/            # 512 KiB chunk cache, singleflight Range coalescing, dirty staging, LRU eviction
 │   ├── mock-gdrive/      # Programmable Google Drive v3 mock HTTP server with fault injection
-│   ├── provider-gdrive/  # Google Drive REST v3 client, OAuth2 PKCE loopback flow, oo7 keyring, retry/backoff
+│   ├── gdrive/           # Google Drive REST v3 client, OAuth2 PKCE loopback flow, oo7 keyring, retry/backoff
 │   ├── vfs/              # Async fuse3::raw::Filesystem (read/writeback, shortcuts, gdoc stubs, permissions)
 │   ├── sync/             # changes.list poller, resumable upload worker, 3-way conflict resolution, pin hydration
 │   ├── ipc/              # Unix domain socket newline-delimited JSON IPC protocol, server, and client
@@ -38,7 +38,7 @@ drivevfs/
 - **Conflict safety & 3-way resolution:** Pre-upload revision/MD5 checks and incoming `changes.list` divergence detection never overwrite remote edits. Conflicts resolve via `keep-local`, `keep-remote`, or `keep-both`.
 - **Offline pinning & LRU cache limits:** Recursive folder/file pinning hydrates files offline and protects `Pinned`, `Dirty`, `Conflict`, and open handles from LRU eviction.
 - **Multi-account daemon + IPC:** `drivevfsd` manages multiple configured accounts and serves `drivevfs` CLI and `drivevfs-gui` over a mode `0600` Unix domain socket.
-- **Open-core provider boundary:** Everything above `crates/provider-gdrive` depends only on `drivevfs_core::provider::CloudProvider`, ready for future providers (OneDrive, Dropbox, S3) and commercial verified OAuth builds.
+- **Bring-your-own Google OAuth + Secret Service keyring:** Authenticates directly against Google Drive with the desktop PKCE loopback flow and stores refresh tokens in Freedesktop Secret Service / KWallet via `oo7` (with optional file-keyring fallback).
 
 ## Building & Testing
 

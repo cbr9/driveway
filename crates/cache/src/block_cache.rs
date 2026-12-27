@@ -11,7 +11,7 @@ use tracing::debug;
 use uuid::Uuid;
 
 use drivevfs_core::error::{CoreError, CoreResult};
-use drivevfs_core::provider::CloudProvider;
+use drivevfs_gdrive::GDriveClient;
 use drivevfs_store::{CacheStats, NodeRow, Store};
 
 type ChunkKey = (u64, u64, u64); // (inode, generation, chunk_index)
@@ -53,7 +53,7 @@ pub struct BlockCache {
     high_watermark: AtomicU64,
     low_watermark: AtomicU64,
     store: Store,
-    provider: Arc<dyn CloudProvider>,
+    client: Arc<GDriveClient>,
     open_handles: Arc<Mutex<HashMap<(u64, u64), usize>>>,
     in_flight: Arc<std::sync::Mutex<HashMap<ChunkKey, Arc<Notify>>>>,
 }
@@ -65,7 +65,7 @@ impl BlockCache {
         high_watermark: u64,
         low_watermark: u64,
         store: Store,
-        provider: Arc<dyn CloudProvider>,
+        client: Arc<GDriveClient>,
     ) -> CoreResult<Self> {
         std::fs::create_dir_all(cache_dir.join("chunks"))?;
         std::fs::create_dir_all(cache_dir.join("dirty"))?;
@@ -76,7 +76,7 @@ impl BlockCache {
             high_watermark: AtomicU64::new(high_watermark),
             low_watermark: AtomicU64::new(low_watermark),
             store,
-            provider,
+            client,
             open_handles: Arc::new(Mutex::new(HashMap::new())),
             in_flight: Arc::new(std::sync::Mutex::new(HashMap::new())),
         })
@@ -309,7 +309,7 @@ impl BlockCache {
         );
 
         let payload = self
-            .provider
+            .client
             .get_range(&node.remote_id, byte_start, byte_end_inclusive)
             .await?;
 
@@ -322,7 +322,7 @@ impl BlockCache {
             let slice = if rel_start < rel_end {
                 &payload[rel_start..rel_end]
             } else {
-                return Err(CoreError::Provider(format!(
+                return Err(CoreError::Api(format!(
                     "short range response for {}: got {} bytes, expected chunk {idx}",
                     node.remote_id,
                     payload.len()
@@ -623,87 +623,15 @@ pub fn compute_file_md5(file: &mut std::fs::File) -> CoreResult<(u64, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use async_trait::async_trait;
-    use drivevfs_core::model::{
-        AccountInfo, ChangeListPage, FileListPage, NodeKind, RemoteNode, ResumableUploadInit,
-        SharedDrive, UploadChunkResult, UploadSession, ROOT_INODE,
-    };
+    use drivevfs_core::credentials::{CredentialStore, MemoryCredentialStore};
+    use drivevfs_core::model::{NodeKind, OAuthTokens, RemoteNode, ROOT_INODE};
+    use drivevfs_gdrive::{build_http_client_for_url, RetryPolicy, TokenManager};
+    use drivevfs_mock_gdrive::{MockGDriveServer, RecordedRequest};
 
-    struct FakeProvider {
-        files: HashMap<String, Vec<u8>>,
-        ranges: Arc<Mutex<Vec<(String, u64, u64)>>>,
-        delay_ms: u64,
-    }
-
-    #[async_trait]
-    impl CloudProvider for FakeProvider {
-        async fn get_about(&self) -> CoreResult<AccountInfo> {
-            unimplemented!()
-        }
-        async fn list_shared_drives(&self) -> CoreResult<Vec<SharedDrive>> {
-            unimplemented!()
-        }
-        async fn fetch_start_page_token(&self) -> CoreResult<String> {
-            unimplemented!()
-        }
-        async fn list_all_files(&self, _: Option<&str>) -> CoreResult<FileListPage> {
-            unimplemented!()
-        }
-        async fn list_changes(&self, _: &str) -> CoreResult<ChangeListPage> {
-            unimplemented!()
-        }
-        async fn get_metadata(&self, _: &str) -> CoreResult<RemoteNode> {
-            unimplemented!()
-        }
-        async fn get_range(&self, id: &str, start: u64, end_inclusive: u64) -> CoreResult<Bytes> {
-            if self.delay_ms > 0 {
-                tokio::time::sleep(std::time::Duration::from_millis(self.delay_ms)).await;
-            }
-            self.ranges
-                .lock()
-                .await
-                .push((id.to_string(), start, end_inclusive));
-            let data = self.files.get(id).expect("missing fake file");
-            Ok(Bytes::copy_from_slice(
-                &data[start as usize..=end_inclusive as usize],
-            ))
-        }
-        async fn create_folder(&self, _: &str, _: &str) -> CoreResult<RemoteNode> {
-            unimplemented!()
-        }
-        async fn start_resumable_upload(&self, _: &ResumableUploadInit) -> CoreResult<UploadSession> {
-            unimplemented!()
-        }
-        async fn upload_chunk(
-            &self,
-            _: &UploadSession,
-            _: u64,
-            _: u64,
-            _: Bytes,
-        ) -> CoreResult<UploadChunkResult> {
-            unimplemented!()
-        }
-        async fn query_upload_offset(&self, _: &UploadSession, _: u64) -> CoreResult<UploadChunkResult> {
-            unimplemented!()
-        }
-        async fn rename_or_move(
-            &self,
-            _: &str,
-            _: Option<&str>,
-            _: Option<&str>,
-            _: Option<&str>,
-        ) -> CoreResult<RemoteNode> {
-            unimplemented!()
-        }
-        async fn trash_file(&self, _: &str) -> CoreResult<()> {
-            unimplemented!()
-        }
-    }
-
-    fn seed_node(store: &Store, id: &str, name: &str, size: u64) -> u64 {
+    fn seed_node(store: &Store, root_id: &str, id: &str, name: &str, size: u64) -> u64 {
         let node = RemoteNode {
             remote_id: id.into(),
-            parent_remote_id: Some("root".into()),
+            parent_remote_id: Some(root_id.into()),
             drive_id: None,
             name: name.into(),
             kind: NodeKind::File,
@@ -724,25 +652,63 @@ mod tests {
         store.get_node_by_remote_id(id).unwrap().unwrap().inode
     }
 
-    type RangeLog = Arc<Mutex<Vec<(String, u64, u64)>>>;
+    fn media_requests(srv: &MockGDriveServer) -> Vec<RecordedRequest> {
+        srv.recorded_requests()
+            .into_iter()
+            .filter(|r| {
+                r.path.starts_with("/drive/v3/files/")
+                    && r.query.as_deref().unwrap_or("").contains("alt=media")
+            })
+            .collect()
+    }
 
-    fn setup(chunk_size: u64, delay_ms: u64) -> (tempfile::TempDir, Store, Arc<BlockCache>, RangeLog) {
+    async fn setup(
+        chunk_size: u64,
+        delay_ms: u64,
+    ) -> (tempfile::TempDir, MockGDriveServer, Store, Arc<BlockCache>) {
         let dir = tempfile::tempdir().unwrap();
-        let store = Store::open_in_memory().unwrap();
-        store.init_roots("acc", "a@b.c", "root", false, false).unwrap();
+        let srv = MockGDriveServer::start().await;
+        let root_id = srv.root_id();
+        srv.set_range_delay_ms(delay_ms);
 
-        let mut files = HashMap::new();
         let data: Vec<u8> = (0..(chunk_size * 4)).map(|i| (i % 251) as u8).collect();
-        files.insert("f1".into(), data.clone());
-        files.insert("f2".into(), data);
-        files.insert("empty".into(), Vec::new());
+        srv.seed_file("f1", &root_id, "f1.bin", data.clone(), true);
+        srv.seed_file("f2", &root_id, "f2.bin", data, true);
+        srv.seed_file("empty", &root_id, "empty.bin", Vec::new(), true);
+        srv.clear_requests();
 
-        let ranges = Arc::new(Mutex::new(Vec::new()));
-        let provider = Arc::new(FakeProvider {
-            files,
-            ranges: ranges.clone(),
-            delay_ms,
-        });
+        let creds = Arc::new(MemoryCredentialStore::new());
+        creds
+            .save_tokens(
+                "acc",
+                &OAuthTokens {
+                    access_token: "tok".into(),
+                    refresh_token: "ref".into(),
+                    expires_at: Utc::now().timestamp() + 3600,
+                },
+            )
+            .await
+            .unwrap();
+        let http = build_http_client_for_url(&srv.base_url()).unwrap();
+        let tokens = Arc::new(TokenManager::new(
+            http.clone(),
+            srv.base_url(),
+            "cid".into(),
+            None,
+            "acc".into(),
+            creds,
+        ));
+        let client = Arc::new(GDriveClient::new(
+            http,
+            srv.base_url(),
+            tokens,
+            RetryPolicy::fast_for_tests(),
+        ));
+
+        let store = Store::open_in_memory().unwrap();
+        store
+            .init_roots("acc", "a@b.c", &root_id, false, false)
+            .unwrap();
         let cache = Arc::new(
             BlockCache::new(
                 dir.path().to_path_buf(),
@@ -750,42 +716,45 @@ mod tests {
                 chunk_size * 10,
                 chunk_size * 2,
                 store.clone(),
-                provider,
+                client,
             )
             .unwrap(),
         );
-        (dir, store, cache, ranges)
+        (dir, srv, store, cache)
     }
 
     #[tokio::test]
     async fn partial_read_fetches_only_touched_chunk_and_caches() {
-        let (_dir, store, cache, ranges) = setup(1024, 0);
-        let ino = seed_node(&store, "f1", "big.bin", 4096);
+        let (_dir, srv, store, cache) = setup(1024, 0).await;
+        let ino = seed_node(&store, &srv.root_id(), "f1", "big.bin", 4096);
 
         let slice = cache.read_at(ino, 1024 + 10, 32).await.unwrap();
         assert_eq!(slice.len(), 32);
         assert_eq!(slice[0], ((1024 + 10) % 251) as u8);
-        assert_eq!(ranges.lock().await.as_slice(), &[("f1".into(), 1024, 2047)]);
+        let reqs = media_requests(&srv);
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].path, "/drive/v3/files/f1");
+        assert_eq!(reqs[0].range.as_deref(), Some("bytes=1024-2047"));
 
         // Second read hits cache
         let slice2 = cache.read_at(ino, 1024 + 50, 16).await.unwrap();
         assert_eq!(slice2.len(), 16);
-        assert_eq!(ranges.lock().await.len(), 1);
+        assert_eq!(media_requests(&srv).len(), 1);
     }
 
     #[tokio::test]
     async fn empty_file_read_issues_zero_requests() {
-        let (_dir, store, cache, ranges) = setup(1024, 0);
-        let ino = seed_node(&store, "empty", "zero.bin", 0);
+        let (_dir, srv, store, cache) = setup(1024, 0).await;
+        let ino = seed_node(&store, &srv.root_id(), "empty", "zero.bin", 0);
         let res = cache.read_at(ino, 0, 100).await.unwrap();
         assert!(res.is_empty());
-        assert!(ranges.lock().await.is_empty());
+        assert!(media_requests(&srv).is_empty());
     }
 
     #[tokio::test]
     async fn concurrent_reads_singleflight_one_range_call() {
-        let (_dir, store, cache, ranges) = setup(1024, 40);
-        let ino = seed_node(&store, "f1", "shared.bin", 4096);
+        let (_dir, srv, store, cache) = setup(1024, 40).await;
+        let ino = seed_node(&store, &srv.root_id(), "f1", "shared.bin", 4096);
 
         let mut tasks = Vec::new();
         for _ in 0..8 {
@@ -796,14 +765,14 @@ mod tests {
             let bytes = t.await.unwrap();
             assert_eq!(bytes.len(), 200);
         }
-        assert_eq!(ranges.lock().await.len(), 1);
+        assert_eq!(media_requests(&srv).len(), 1);
     }
 
     #[tokio::test]
     async fn dirty_write_truncate_and_eviction_protection() {
-        let (_dir, store, cache, _ranges) = setup(1024, 0);
-        let ino_cached = seed_node(&store, "f1", "cached.bin", 4096);
-        let ino_pinned = seed_node(&store, "f2", "pinned.bin", 4096);
+        let (_dir, srv, store, cache) = setup(1024, 0).await;
+        let ino_cached = seed_node(&store, &srv.root_id(), "f1", "cached.bin", 4096);
+        let ino_pinned = seed_node(&store, &srv.root_id(), "f2", "pinned.bin", 4096);
 
         cache.read_at(ino_cached, 0, 2048).await.unwrap();
         store.set_pinned(ino_pinned, true, false).unwrap();

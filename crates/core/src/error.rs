@@ -32,8 +32,8 @@ pub enum CoreError {
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 
-    #[error("provider error: {0}")]
-    Provider(String),
+    #[error("google drive api error: {0}")]
+    Api(String),
 
     #[error("{0}")]
     Other(String),

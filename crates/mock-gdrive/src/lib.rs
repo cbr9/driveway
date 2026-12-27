@@ -139,6 +139,7 @@ struct MockInner {
     upload_drop_after_chunks: Option<usize>,
     upload_chunks_seen: usize,
     next_refreshed_token: String,
+    range_delay_ms: u64,
 }
 
 impl MockInner {
@@ -260,6 +261,7 @@ impl MockGDriveServer {
             upload_drop_after_chunks: None,
             upload_chunks_seen: 0,
             next_refreshed_token: "refreshed-access-token".into(),
+            range_delay_ms: 0,
         }));
 
         let app = Router::new()
@@ -317,6 +319,10 @@ impl MockGDriveServer {
     pub fn set_refreshed_token(&self, token: &str) {
         let mut inner = self.inner.lock().unwrap();
         inner.next_refreshed_token = token.to_string();
+    }
+
+    pub fn set_range_delay_ms(&self, ms: u64) {
+        self.inner.lock().unwrap().range_delay_ms = ms;
     }
 
     pub fn inject_status_on_next(
@@ -816,34 +822,41 @@ async fn handle_get_file(
     uri: Uri,
     headers: HeaderMap,
 ) -> Response {
-    let mut inner = state.lock().unwrap();
-    inner.record_req(&method, &uri, &headers);
-    if let Some(r) = inner.check_fault(uri.path()) {
-        return r;
-    }
-    if let Some(r) = inner.check_auth(&headers) {
-        return r;
-    }
+    let (file, delay_ms) = {
+        let mut inner = state.lock().unwrap();
+        inner.record_req(&method, &uri, &headers);
+        if let Some(r) = inner.check_fault(uri.path()) {
+            return r;
+        }
+        if let Some(r) = inner.check_auth(&headers) {
+            return r;
+        }
 
-    if id == "root" {
-        let root_id = inner.root_id.clone();
-        return Json(json!({
-            "id": root_id,
-            "name": "My Drive",
-            "mimeType": GOOGLE_FOLDER_MIME
-        }))
-        .into_response();
-    }
-
-    let Some(file) = inner.files.get(&id).cloned() else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(json!({"error": {"code": 404, "message": "file not found"}})),
-        )
+        if id == "root" {
+            let root_id = inner.root_id.clone();
+            return Json(json!({
+                "id": root_id,
+                "name": "My Drive",
+                "mimeType": GOOGLE_FOLDER_MIME
+            }))
             .into_response();
+        }
+
+        let Some(file) = inner.files.get(&id).cloned() else {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({"error": {"code": 404, "message": "file not found"}})),
+            )
+                .into_response();
+        };
+
+        (file, inner.range_delay_ms)
     };
 
     if q.alt.as_deref() == Some("media") {
+        if delay_ms > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+        }
         let total = file.content.len() as u64;
         if let Some(range_hdr) = headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
             if let Some((start, end_opt)) = parse_http_range(range_hdr) {

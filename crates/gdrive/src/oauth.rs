@@ -176,7 +176,7 @@ pub async fn run_pkce_loopback_login(
     let parsed: TokenEndpointResponse = resp
         .json()
         .await
-        .map_err(|e| CoreError::Provider(format!("invalid token response: {e}")))?;
+        .map_err(|e| CoreError::Api(format!("invalid token response: {e}")))?;
     let refresh_token = parsed
         .refresh_token
         .ok_or_else(|| CoreError::AuthRequired("no refresh_token returned".into()))?;
@@ -292,7 +292,7 @@ impl TokenManager {
         let parsed: TokenEndpointResponse = resp
             .json()
             .await
-            .map_err(|e| CoreError::Provider(format!("invalid refresh response: {e}")))?;
+            .map_err(|e| CoreError::Api(format!("invalid refresh response: {e}")))?;
         let next = OAuthTokens {
             access_token: parsed.access_token,
             refresh_token: parsed

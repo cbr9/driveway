@@ -13,13 +13,12 @@ use drivevfs_cache::BlockCache;
 use drivevfs_core::config::{AccountConfig, Config};
 use drivevfs_core::credentials::{CredentialStore, FileCredentialStore};
 use drivevfs_core::error::{CoreError, CoreResult};
-use drivevfs_core::provider::CloudProvider;
+use drivevfs_gdrive::{
+    build_http_client_for_url, GDriveClient, KeyringCredentialStore, RetryPolicy, TokenManager,
+};
 use drivevfs_ipc::{
     AccountStatus, CacheStatsReport, DaemonService, IpcEvent, IpcRequest, IpcResponse,
     NodeSummary, PruneResult,
-};
-use drivevfs_provider_gdrive::{
-    build_http_client_for_url, GDriveProvider, KeyringCredentialStore, RetryPolicy, TokenManager,
 };
 use drivevfs_store::Store;
 use drivevfs_sync::{SyncEngine, SyncEvent, TransferTracker};
@@ -193,7 +192,7 @@ fn build_account_runtime(
         acc.id.clone(),
         creds,
     ));
-    let provider: Arc<dyn CloudProvider> = Arc::new(GDriveProvider::new(
+    let client = Arc::new(GDriveClient::new(
         http,
         acc.api_base_url.clone(),
         tokens,
@@ -205,7 +204,7 @@ fn build_account_runtime(
         cfg.cache_high_watermark_bytes,
         cfg.cache_low_watermark_bytes,
         store.clone(),
-        provider.clone(),
+        client.clone(),
     )?);
     let sync_notify = Arc::new(Notify::new());
     let tracker = Arc::new(TransferTracker::new(acc.id.clone()));
@@ -217,7 +216,7 @@ fn build_account_runtime(
         Duration::from_secs(cfg.poll_interval_secs.max(1)),
         store.clone(),
         cache.clone(),
-        provider,
+        client,
         sync_notify.clone(),
         tracker,
     ));

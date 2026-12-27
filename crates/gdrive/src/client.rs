@@ -1,7 +1,6 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use async_trait::async_trait;
 use bytes::Bytes;
 use reqwest::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, LOCATION, RANGE, RETRY_AFTER};
 use reqwest::{Method, Response, StatusCode};
@@ -14,7 +13,6 @@ use drivevfs_core::model::{
     AccountInfo, ChangeEvent, ChangeListPage, FileListPage, RemoteNode, ResumableUploadInit,
     SharedDrive, UploadChunkResult, UploadSession,
 };
-use drivevfs_core::provider::CloudProvider;
 
 use crate::oauth::TokenManager;
 use crate::retry::RetryPolicy;
@@ -48,14 +46,14 @@ pub fn build_http_client() -> CoreResult<reqwest::Client> {
     build_http_client_for_url(DEFAULT_API_BASE_URL)
 }
 
-pub struct GDriveProvider {
+pub struct GDriveClient {
     http: reqwest::Client,
     api_base_url: String,
     tokens: Arc<TokenManager>,
     retry: RetryPolicy,
 }
 
-impl GDriveProvider {
+impl GDriveClient {
     pub fn new(
         http: reqwest::Client,
         api_base_url: String,
@@ -100,7 +98,7 @@ fn map_reqwest_err(e: reqwest::Error) -> CoreError {
     if e.is_connect() || e.is_timeout() || e.is_request() {
         CoreError::Offline(format!("network error: {e}"))
     } else {
-        CoreError::Provider(format!("http error: {e}"))
+        CoreError::Api(format!("http error: {e}"))
     }
 }
 
@@ -142,7 +140,7 @@ async fn check_status_or_return(resp: Response) -> CoreResult<Response> {
         | StatusCode::SERVICE_UNAVAILABLE
         | StatusCode::GATEWAY_TIMEOUT
         | StatusCode::INTERNAL_SERVER_ERROR => CoreError::Offline(format!("{status}: {body}")),
-        _ => CoreError::Provider(format!("unexpected status {status}: {body}")),
+        _ => CoreError::Api(format!("unexpected status {status}: {body}")),
     })
 }
 
@@ -159,9 +157,8 @@ fn parse_range_header_end(resp: &Response) -> u64 {
     end_s.parse::<u64>().map(|e| e + 1).unwrap_or(0)
 }
 
-#[async_trait]
-impl CloudProvider for GDriveProvider {
-    async fn get_about(&self) -> CoreResult<AccountInfo> {
+impl GDriveClient {
+    pub async fn get_about(&self) -> CoreResult<AccountInfo> {
         let url = self.url("/drive/v3/about");
         let resp = self
             .send_authed(|http, tok| {
@@ -173,7 +170,7 @@ impl CloudProvider for GDriveProvider {
         let parsed: AboutResponse = resp
             .json()
             .await
-            .map_err(|e| CoreError::Provider(format!("about decode: {e}")))?;
+            .map_err(|e| CoreError::Api(format!("about decode: {e}")))?;
 
         let root_remote_id = match parsed.root_id {
             Some(id) => id,
@@ -190,7 +187,7 @@ impl CloudProvider for GDriveProvider {
                 let rf: serde_json::Value = root_resp
                     .json()
                     .await
-                    .map_err(|e| CoreError::Provider(format!("root id decode: {e}")))?;
+                    .map_err(|e| CoreError::Api(format!("root id decode: {e}")))?;
                 rf.get("id")
                     .and_then(|v| v.as_str())
                     .unwrap_or("root")
@@ -217,7 +214,7 @@ impl CloudProvider for GDriveProvider {
         })
     }
 
-    async fn list_shared_drives(&self) -> CoreResult<Vec<SharedDrive>> {
+    pub async fn list_shared_drives(&self) -> CoreResult<Vec<SharedDrive>> {
         let url = self.url("/drive/v3/drives");
         let resp = self
             .send_authed(|http, tok| {
@@ -229,11 +226,11 @@ impl CloudProvider for GDriveProvider {
         let parsed: DrivesResponse = resp
             .json()
             .await
-            .map_err(|e| CoreError::Provider(format!("drives decode: {e}")))?;
+            .map_err(|e| CoreError::Api(format!("drives decode: {e}")))?;
         Ok(parsed.drives.into_iter().map(Into::into).collect())
     }
 
-    async fn fetch_start_page_token(&self) -> CoreResult<String> {
+    pub async fn fetch_start_page_token(&self) -> CoreResult<String> {
         let url = self.url("/drive/v3/changes/startPageToken");
         let resp = self
             .send_authed(|http, tok| {
@@ -245,11 +242,11 @@ impl CloudProvider for GDriveProvider {
         let parsed: StartPageTokenResponse = resp
             .json()
             .await
-            .map_err(|e| CoreError::Provider(format!("startPageToken decode: {e}")))?;
+            .map_err(|e| CoreError::Api(format!("startPageToken decode: {e}")))?;
         Ok(parsed.start_page_token)
     }
 
-    async fn list_all_files(&self, page_token: Option<&str>) -> CoreResult<FileListPage> {
+    pub async fn list_all_files(&self, page_token: Option<&str>) -> CoreResult<FileListPage> {
         let url = self.url("/drive/v3/files");
         let fields = format!("nextPageToken,files({DRIVE_FILE_FIELDS})");
         let tok_owned = page_token.map(str::to_string);
@@ -274,14 +271,14 @@ impl CloudProvider for GDriveProvider {
         let parsed: FileListResponse = resp
             .json()
             .await
-            .map_err(|e| CoreError::Provider(format!("files list decode: {e}")))?;
+            .map_err(|e| CoreError::Api(format!("files list decode: {e}")))?;
         Ok(FileListPage {
             files: parsed.files.into_iter().map(Into::into).collect(),
             next_page_token: parsed.next_page_token,
         })
     }
 
-    async fn list_changes(&self, page_token: &str) -> CoreResult<ChangeListPage> {
+    pub async fn list_changes(&self, page_token: &str) -> CoreResult<ChangeListPage> {
         let url = self.url("/drive/v3/changes");
         let fields = format!("nextPageToken,newStartPageToken,changes(fileId,removed,file({DRIVE_FILE_FIELDS}))");
         let resp = self
@@ -300,7 +297,7 @@ impl CloudProvider for GDriveProvider {
         let parsed: ChangesResponse = resp
             .json()
             .await
-            .map_err(|e| CoreError::Provider(format!("changes decode: {e}")))?;
+            .map_err(|e| CoreError::Api(format!("changes decode: {e}")))?;
         let changes = parsed
             .changes
             .into_iter()
@@ -325,7 +322,7 @@ impl CloudProvider for GDriveProvider {
         })
     }
 
-    async fn get_metadata(&self, remote_id: &str) -> CoreResult<RemoteNode> {
+    pub async fn get_metadata(&self, remote_id: &str) -> CoreResult<RemoteNode> {
         let url = self.url(&format!("/drive/v3/files/{remote_id}"));
         let resp = self
             .send_authed(|http, tok| {
@@ -340,11 +337,11 @@ impl CloudProvider for GDriveProvider {
         let file: DriveFile = resp
             .json()
             .await
-            .map_err(|e| CoreError::Provider(format!("metadata decode: {e}")))?;
+            .map_err(|e| CoreError::Api(format!("metadata decode: {e}")))?;
         Ok(file.into())
     }
 
-    async fn get_range(&self, remote_id: &str, start: u64, end_inclusive: u64) -> CoreResult<Bytes> {
+    pub async fn get_range(&self, remote_id: &str, start: u64, end_inclusive: u64) -> CoreResult<Bytes> {
         let url = self.url(&format!("/drive/v3/files/{remote_id}"));
         let range_hdr = format!("bytes={start}-{end_inclusive}");
         let resp = self
@@ -360,7 +357,7 @@ impl CloudProvider for GDriveProvider {
             .map_err(|e| CoreError::Offline(format!("range read error: {e}")))
     }
 
-    async fn create_folder(&self, parent_remote_id: &str, name: &str) -> CoreResult<RemoteNode> {
+    pub async fn create_folder(&self, parent_remote_id: &str, name: &str) -> CoreResult<RemoteNode> {
         let url = self.url("/drive/v3/files");
         let body = json!({
             "name": name,
@@ -381,11 +378,11 @@ impl CloudProvider for GDriveProvider {
         let file: DriveFile = resp
             .json()
             .await
-            .map_err(|e| CoreError::Provider(format!("create_folder decode: {e}")))?;
+            .map_err(|e| CoreError::Api(format!("create_folder decode: {e}")))?;
         Ok(file.into())
     }
 
-    async fn start_resumable_upload(&self, init: &ResumableUploadInit) -> CoreResult<UploadSession> {
+    pub async fn start_resumable_upload(&self, init: &ResumableUploadInit) -> CoreResult<UploadSession> {
         let (method, url, body) = if let Some(ref remote_id) = init.remote_id {
             (
                 Method::PATCH,
@@ -423,13 +420,13 @@ impl CloudProvider for GDriveProvider {
             .headers()
             .get(LOCATION)
             .and_then(|v| v.to_str().ok())
-            .ok_or_else(|| CoreError::Provider("missing Location header on resumable init".into()))?;
+            .ok_or_else(|| CoreError::Api("missing Location header on resumable init".into()))?;
         Ok(UploadSession {
             upload_uri: location.to_string(),
         })
     }
 
-    async fn upload_chunk(
+    pub async fn upload_chunk(
         &self,
         session: &UploadSession,
         offset: u64,
@@ -461,11 +458,11 @@ impl CloudProvider for GDriveProvider {
         let file: DriveFile = resp
             .json()
             .await
-            .map_err(|e| CoreError::Provider(format!("upload complete decode: {e}")))?;
+            .map_err(|e| CoreError::Api(format!("upload complete decode: {e}")))?;
         Ok(UploadChunkResult::Complete(file.into()))
     }
 
-    async fn query_upload_offset(
+    pub async fn query_upload_offset(
         &self,
         session: &UploadSession,
         total_size: u64,
@@ -487,11 +484,11 @@ impl CloudProvider for GDriveProvider {
         let file: DriveFile = resp
             .json()
             .await
-            .map_err(|e| CoreError::Provider(format!("upload offset decode: {e}")))?;
+            .map_err(|e| CoreError::Api(format!("upload offset decode: {e}")))?;
         Ok(UploadChunkResult::Complete(file.into()))
     }
 
-    async fn rename_or_move(
+    pub async fn rename_or_move(
         &self,
         remote_id: &str,
         new_name: Option<&str>,
@@ -527,11 +524,11 @@ impl CloudProvider for GDriveProvider {
         let file: DriveFile = resp
             .json()
             .await
-            .map_err(|e| CoreError::Provider(format!("rename_or_move decode: {e}")))?;
+            .map_err(|e| CoreError::Api(format!("rename_or_move decode: {e}")))?;
         Ok(file.into())
     }
 
-    async fn trash_file(&self, remote_id: &str) -> CoreResult<()> {
+    pub async fn trash_file(&self, remote_id: &str) -> CoreResult<()> {
         let url = self.url(&format!("/drive/v3/files/{remote_id}"));
         let body = json!({ "trashed": true });
         self.send_authed(|http, tok| {

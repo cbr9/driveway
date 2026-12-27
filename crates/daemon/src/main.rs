@@ -8,7 +8,7 @@ use tracing::{info, warn};
 use drivevfs_core::config::{default_config_path, Config};
 use drivevfs_daemon::DaemonController;
 use drivevfs_ipc::IpcServer;
-use drivevfs_provider_gdrive::RetryPolicy;
+use drivevfs_gdrive::RetryPolicy;
 
 #[derive(Debug, Parser)]
 #[command(name = "drivevfsd", about = "Headless daemon for drivevfs")]

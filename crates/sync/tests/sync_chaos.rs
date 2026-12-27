@@ -6,11 +6,10 @@ use chrono::Utc;
 use drivevfs_cache::BlockCache;
 use drivevfs_core::credentials::{CredentialStore, MemoryCredentialStore};
 use drivevfs_core::model::{ConflictResolution, OAuthTokens, ROOT_INODE};
-use drivevfs_core::provider::CloudProvider;
-use drivevfs_mock_gdrive::MockGDriveServer;
-use drivevfs_provider_gdrive::{
-    build_http_client_for_url, GDriveProvider, RetryPolicy, TokenManager,
+use drivevfs_gdrive::{
+    build_http_client_for_url, GDriveClient, RetryPolicy, TokenManager,
 };
+use drivevfs_mock_gdrive::MockGDriveServer;
 use drivevfs_store::Store;
 use drivevfs_sync::{SyncEngine, TransferTracker};
 use drivevfs_vfs::DriveFs;
@@ -51,7 +50,7 @@ async fn setup_harness(chunk_size: u64) -> Harness {
         "acc1".into(),
         creds,
     ));
-    let provider: Arc<dyn CloudProvider> = Arc::new(GDriveProvider::new(
+    let client = Arc::new(GDriveClient::new(
         http,
         srv.base_url(),
         tokens,
@@ -66,7 +65,7 @@ async fn setup_harness(chunk_size: u64) -> Harness {
             chunk_size * 100,
             chunk_size * 50,
             store.clone(),
-            provider.clone(),
+            client.clone(),
         )
         .unwrap(),
     );
@@ -80,7 +79,7 @@ async fn setup_harness(chunk_size: u64) -> Harness {
         Duration::from_secs(60),
         store.clone(),
         cache.clone(),
-        provider,
+        client,
         sync_notify.clone(),
         tracker,
     ));

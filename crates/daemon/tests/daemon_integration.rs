@@ -7,7 +7,7 @@ use drivevfs_core::model::{ConflictResolution, OAuthTokens, ROOT_INODE};
 use drivevfs_daemon::DaemonController;
 use drivevfs_ipc::{IpcClient, IpcServer};
 use drivevfs_mock_gdrive::MockGDriveServer;
-use drivevfs_provider_gdrive::RetryPolicy;
+use drivevfs_gdrive::RetryPolicy;
 use fuse3::raw::{Filesystem, Request};
 use std::ffi::OsStr;
 use tokio_util::sync::CancellationToken;
@@ -50,7 +50,6 @@ async fn multi_account_daemon_serves_all_ipc_operations() {
             AccountConfig {
                 id: "personal".into(),
                 email: "p@example.com".into(),
-                provider: "gdrive".into(),
                 mount_point: dir.path().join("mnt-personal"),
                 oauth_client_id: "cid".into(),
                 oauth_client_secret: None,
@@ -64,7 +63,6 @@ async fn multi_account_daemon_serves_all_ipc_operations() {
             AccountConfig {
                 id: "work".into(),
                 email: "w@example.com".into(),
-                provider: "gdrive".into(),
                 mount_point: dir.path().join("mnt-work"),
                 oauth_client_id: "cid".into(),
                 oauth_client_secret: None,

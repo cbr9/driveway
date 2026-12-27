@@ -18,7 +18,7 @@ use drivevfs_core::model::{
     ResumableUploadInit, TransferDirection, TransferState, TransferStatus, UploadChunkResult,
     UploadSession, ROOT_INODE,
 };
-use drivevfs_core::provider::CloudProvider;
+use drivevfs_gdrive::GDriveClient;
 use drivevfs_store::{ConflictCandidate, Store, UploadJob, UploadOpKind};
 
 use crate::tracker::TransferTracker;
@@ -32,7 +32,7 @@ pub struct SyncEngine {
     retry_base_secs: AtomicU64,
     store: Store,
     cache: Arc<BlockCache>,
-    provider: Arc<dyn CloudProvider>,
+    client: Arc<GDriveClient>,
     sync_notify: Arc<Notify>,
     tracker: Arc<TransferTracker>,
 }
@@ -47,7 +47,7 @@ impl SyncEngine {
         poll_interval: Duration,
         store: Store,
         cache: Arc<BlockCache>,
-        provider: Arc<dyn CloudProvider>,
+        client: Arc<GDriveClient>,
         sync_notify: Arc<Notify>,
         tracker: Arc<TransferTracker>,
     ) -> Self {
@@ -60,7 +60,7 @@ impl SyncEngine {
             retry_base_secs: AtomicU64::new(5),
             store,
             cache,
-            provider,
+            client,
             sync_notify,
             tracker,
         }
@@ -89,7 +89,7 @@ impl SyncEngine {
     }
 
     async fn full_sync_inner(&self) -> CoreResult<()> {
-        let about = self.provider.get_about().await?;
+        let about = self.client.get_about().await?;
         self.store.init_roots(
             &self.account_id,
             &about.email,
@@ -99,16 +99,16 @@ impl SyncEngine {
         )?;
         self.store.set_quota(about.quota_limit, about.quota_usage)?;
 
-        let start_token = self.provider.fetch_start_page_token().await?;
+        let start_token = self.client.fetch_start_page_token().await?;
 
         if self.include_shared_drives {
-            let drives = self.provider.list_shared_drives().await?;
+            let drives = self.client.list_shared_drives().await?;
             self.store.upsert_shared_drives(&drives)?;
         }
 
         let mut page_token: Option<String> = None;
         loop {
-            let page = self.provider.list_all_files(page_token.as_deref()).await?;
+            let page = self.client.list_all_files(page_token.as_deref()).await?;
             let report = self.store.upsert_remote_nodes(&page.files)?;
             for cand in report.conflicts {
                 self.record_conflict_candidate(cand)?;
@@ -158,7 +158,7 @@ impl SyncEngine {
         let mut pinned_to_refresh: Vec<u64> = Vec::new();
 
         loop {
-            let page = self.provider.list_changes(&cursor).await?;
+            let page = self.client.list_changes(&cursor).await?;
             let mut upserts = Vec::new();
             let mut removes = Vec::new();
             for ch in page.changes {
@@ -308,7 +308,7 @@ impl SyncEngine {
                     return Ok(false);
                 }
                 let remote = self
-                    .provider
+                    .client
                     .create_folder(&parent_node.remote_id, name)
                     .await?;
                 self.store.mark_synced(job.inode, &remote, 1)?;
@@ -376,7 +376,7 @@ impl SyncEngine {
 
                 // Pre-upload conflict check: never silently clobber remote edits.
                 if job.upload_uri.is_none() {
-                    let remote_meta = self.provider.get_metadata(remote_id).await?;
+                    let remote_meta = self.client.get_metadata(remote_id).await?;
                     let rev_mismatch = base_rev.is_some()
                         && remote_meta.revision_id.as_deref() != base_rev;
                     let md5_mismatch =
@@ -439,7 +439,7 @@ impl SyncEngine {
                     return Ok(false);
                 }
                 let updated = self
-                    .provider
+                    .client
                     .rename_or_move(
                         remote_id,
                         new_name,
@@ -456,7 +456,7 @@ impl SyncEngine {
                     .get("remote_id")
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| CoreError::Other("missing remote_id".into()))?;
-                self.provider.trash_file(remote_id).await?;
+                self.client.trash_file(remote_id).await?;
                 self.store.complete_upload(job.id)?;
                 Ok(true)
             }
@@ -477,7 +477,7 @@ impl SyncEngine {
             let sess = UploadSession {
                 upload_uri: uri.clone(),
             };
-            match self.provider.query_upload_offset(&sess, init.total_size).await? {
+            match self.client.query_upload_offset(&sess, init.total_size).await? {
                 UploadChunkResult::Complete(remote) => {
                     self.finalize_uploaded_file(job, old_gen, &remote, staging_path, &tid)
                         .await?;
@@ -486,7 +486,7 @@ impl SyncEngine {
                 UploadChunkResult::InProgress { next_offset } => (sess, next_offset),
             }
         } else {
-            let sess = self.provider.start_resumable_upload(init).await?;
+            let sess = self.client.start_resumable_upload(init).await?;
             self.store.set_upload_uri(job.id, &sess.upload_uri)?;
             (sess, 0)
         };
@@ -507,13 +507,13 @@ impl SyncEngine {
 
         if init.total_size == 0 {
             if let UploadChunkResult::Complete(remote) =
-                self.provider.query_upload_offset(&session, 0).await?
+                self.client.query_upload_offset(&session, 0).await?
             {
                 self.finalize_uploaded_file(job, old_gen, &remote, staging_path, &tid)
                     .await?;
                 return Ok(remote);
             }
-            return Err(CoreError::Provider("0-byte upload did not complete".into()));
+            return Err(CoreError::Api("0-byte upload did not complete".into()));
         }
 
         let mut file = std::fs::File::open(staging_path)?;
@@ -535,7 +535,7 @@ impl SyncEngine {
             }
 
             let res = self
-                .provider
+                .client
                 .upload_chunk(&session, offset, init.total_size, Bytes::from(buf))
                 .await?;
             match res {
@@ -564,7 +564,7 @@ impl SyncEngine {
             }
         }
 
-        Err(CoreError::Provider("resumable upload loop exited without completion".into()))
+        Err(CoreError::Api("resumable upload loop exited without completion".into()))
     }
 
     async fn finalize_uploaded_file(
@@ -596,7 +596,7 @@ impl SyncEngine {
             .store
             .get_conflict(conflict_id)?
             .ok_or_else(|| CoreError::NotFound(format!("conflict {conflict_id}")))?;
-        let remote_meta = self.provider.get_metadata(&conflict.remote_id).await?;
+        let remote_meta = self.client.get_metadata(&conflict.remote_id).await?;
         let node = self
             .store
             .get_node(conflict.inode)?
