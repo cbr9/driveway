@@ -9,7 +9,8 @@ use driveway_core::model::{
     TransferStatus,
 };
 use driveway_ipc::{
-    AccountStatus, BackupFolderStatus, CacheStatsReport, IpcEvent, NodeSummary, PruneResult,
+    AccountStatus, BackupFolderStatus, CacheStatsReport, ConfigInfo, IpcEvent, NodeSummary,
+    PruneResult,
 };
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,6 +76,15 @@ impl ThemePreference {
             Self::System => 0,
             Self::Light => 1,
             Self::Dark => 2,
+        }
+    }
+
+    pub fn from_str_opt(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "system" => Some(Self::System),
+            "light" => Some(Self::Light),
+            "dark" => Some(Self::Dark),
+            _ => None,
         }
     }
 }
@@ -176,6 +186,7 @@ pub enum Message {
     ConflictsLoaded(Result<Vec<ConflictRecord>, String>),
     DeletionsLoaded(Result<Vec<PendingDeletionRecord>, String>),
     CacheStatsLoaded(Result<Vec<CacheStatsReport>, String>),
+    ConfigInfoLoaded(Result<ConfigInfo, String>),
     PinToggle {
         path: String,
         pin: bool,
@@ -192,6 +203,9 @@ pub enum Message {
     ResolveAllDeletions(PendingDeletionAction),
     MoveMountFolder,
     MoveMountConfirmed(PathBuf),
+    MoveCacheFolder,
+    MoveCacheConfirmed(PathBuf),
+    OpenCacheFolder,
     AddBackupFolder,
     AddBackupConfirmed(PathBuf),
     RemoveBackup(String),
@@ -252,6 +266,7 @@ pub struct GuiState {
     pub socket_path: PathBuf,
     pub tab: Tab,
     pub theme_mode: ThemePreference,
+    pub config_info: ConfigInfo,
     pub accounts: Vec<AccountStatus>,
     pub selected_account: Option<String>,
     pub current_path: String,
@@ -283,6 +298,16 @@ impl GuiState {
             socket_path,
             tab: Tab::Files,
             theme_mode: ThemePreference::System,
+            config_info: ConfigInfo {
+                config_path: String::new(),
+                resolved_path: None,
+                read_only: false,
+                nix_managed: false,
+                reason: None,
+                cache_dir: String::new(),
+                data_dir: String::new(),
+                managed_theme: None,
+            },
             accounts: Vec::new(),
             selected_account: None,
             current_path: "/".into(),
@@ -307,6 +332,11 @@ impl GuiState {
             banner_is_error: false,
             connected: false,
         }
+    }
+
+    pub fn with_config_info(mut self, info: ConfigInfo) -> Self {
+        self.config_info = info;
+        self
     }
 
     pub fn active_account_status(&self) -> Option<&AccountStatus> {
@@ -551,6 +581,18 @@ impl GuiState {
                     }
                 }
                 self.cache_stats = s.clone();
+            }
+            Message::ConfigInfoLoaded(Ok(info)) => {
+                if info.read_only {
+                    if let Some(pref) = info
+                        .managed_theme
+                        .as_deref()
+                        .and_then(ThemePreference::from_str_opt)
+                    {
+                        self.theme_mode = pref;
+                    }
+                }
+                self.config_info = info.clone();
             }
             Message::HighMbChanged(v) => self.high_mb_input = v.clone(),
             Message::LowMbChanged(v) => self.low_mb_input = v.clone(),
@@ -1052,5 +1094,29 @@ mod tests {
             auth_required: true,
         }));
         assert!(st.active_account_status().unwrap().auth_required);
+    }
+
+    #[test]
+    fn loads_config_info_and_applies_managed_theme() {
+        let mut st = GuiState::new(PathBuf::from("/tmp/d.sock"));
+        assert!(!st.config_info.read_only);
+        st.apply_pure(&Message::ConfigInfoLoaded(Ok(ConfigInfo {
+            config_path: "/home/u/.config/driveway/config.toml".into(),
+            resolved_path: Some("/nix/store/abc-driveway-config.toml".into()),
+            read_only: true,
+            nix_managed: true,
+            reason: Some("Managed declaratively via Nix store (/nix/store)".into()),
+            cache_dir: "/mnt/fast/driveway-cache".into(),
+            data_dir: "/home/u/.local/share/driveway".into(),
+            managed_theme: Some("light".into()),
+        })));
+        assert!(st.config_info.read_only);
+        assert!(st.config_info.nix_managed);
+        assert_eq!(st.config_info.cache_dir, "/mnt/fast/driveway-cache");
+        assert_eq!(st.theme_mode, ThemePreference::Light);
+        assert_eq!(
+            ThemePreference::from_str_opt("DARK"),
+            Some(ThemePreference::Dark)
+        );
     }
 }

@@ -8,7 +8,8 @@ use std::sync::Arc;
 use adw::prelude::*;
 use chrono::Utc;
 use driveway_core::config::{
-    AccountConfig, Config, DEFAULT_API_BASE_URL, DEFAULT_OAUTH_BASE_URL,
+    default_cache_dir, default_data_dir, inspect_config_path, AccountConfig, Config,
+    DEFAULT_API_BASE_URL, DEFAULT_OAUTH_BASE_URL,
 };
 use driveway_core::credentials::{CredentialStore, FileCredentialStore};
 use driveway_core::mime::{drive_web_url, MY_DRIVE_WEB_URL};
@@ -20,7 +21,7 @@ use driveway_gdrive::{
     build_http_client_for_url, run_pkce_loopback_login_with_options, KeyringCredentialStore,
     DEFAULT_OAUTH_TIMEOUT,
 };
-use driveway_ipc::{BackupFolderStatus, IpcClient, IpcEvent, NodeSummary};
+use driveway_ipc::{BackupFolderStatus, ConfigInfo, IpcClient, IpcEvent, NodeSummary};
 use gtk::gdk;
 use gtk::glib;
 use gtk4 as gtk;
@@ -85,6 +86,7 @@ struct Widgets {
     content_title: adw::WindowTitle,
     account_dropdown: gtk::DropDown,
     account_model: gtk::StringList,
+    add_account_btn: gtk::Button,
     status_pill: gtk::Label,
     sidebar_list: gtk::ListBox,
     activity_badge: gtk::Label,
@@ -96,6 +98,7 @@ struct Widgets {
     open_web_btn: gtk::Button,
     pause_btn: gtk::Button,
     auth_banner: adw::Banner,
+    config_banner: adw::Banner,
     search_toggle: gtk::ToggleButton,
     search_bar: gtk::SearchBar,
     search_entry: gtk::SearchEntry,
@@ -109,6 +112,7 @@ struct Widgets {
     files_status: adw::StatusPage,
     files_list: gtk::ListBox,
     // Backups page
+    empty_add_backup_btn: gtk::Button,
     backups_inner_stack: gtk::Stack,
     backups_box: gtk::Box,
     // Activity page
@@ -122,6 +126,9 @@ struct Widgets {
     deletions_inner_stack: gtk::Stack,
     deletions_box: gtk::Box,
     // Settings page
+    config_path_row: adw::ActionRow,
+    config_mode_pill: gtk::Label,
+    config_target_row: adw::ActionRow,
     theme_row: adw::ComboRow,
     account_email_row: adw::ActionRow,
     account_mount_row: adw::ActionRow,
@@ -129,6 +136,7 @@ struct Widgets {
     mount_move_btn: gtk::Button,
     account_status_row: adw::ActionRow,
     account_quota_row: adw::ActionRow,
+    add_account_settings_btn: gtk::Button,
     sign_out_btn: gtk::Button,
     confirm_deletions_row: adw::SwitchRow,
     shared_drives_row: adw::SwitchRow,
@@ -137,12 +145,17 @@ struct Widgets {
     max_upload_spin: adw::SpinRow,
     max_download_spin: adw::SpinRow,
     apply_sync_btn: gtk::Button,
+    cache_dir_row: adw::ActionRow,
+    cache_move_btn: gtk::Button,
+    cache_open_btn: gtk::Button,
     cache_total_row: adw::ActionRow,
     cache_pinned_row: adw::ActionRow,
     cache_dirty_row: adw::ActionRow,
     cache_evictable_row: adw::ActionRow,
+    preset_buttons: Vec<gtk::Button>,
     high_spin: adw::SpinRow,
     low_spin: adw::SpinRow,
+    apply_limits_btn: gtk::Button,
 }
 
 struct UiOptions {
@@ -175,13 +188,17 @@ pub fn run(
     let rt = Arc::new(tokio::runtime::Runtime::new()?);
     let app = adw::Application::builder().application_id(APP_ID).build();
     let prefs = GuiPrefs::load_from(&GuiPrefs::default_path());
+    let file_theme = Config::load_or_default(&config_path)
+        .ok()
+        .and_then(|c| c.theme)
+        .and_then(|t| ThemePreference::from_str_opt(&t));
     let tray_rx_slot: Rc<RefCell<Option<async_channel::Receiver<TrayCommand>>>> =
         Rc::new(RefCell::new(tray_rx));
 
     let sock_for_activate = socket_path;
     let cfg_for_activate = config_path;
     let rt_for_activate = rt;
-    let initial_theme = prefs.theme;
+    let initial_theme = file_theme.unwrap_or(prefs.theme);
     app.connect_activate(move |app| {
         if let Some(win) = app.active_window() {
             win.set_visible(true);
@@ -512,6 +529,10 @@ fn build_ui(
         .button_label("Sign In Again")
         .revealed(false)
         .build();
+    let config_banner = adw::Banner::builder()
+        .title("Configuration is read-only — edit your Nix configuration to change settings")
+        .revealed(false)
+        .build();
 
     // --- Files Page ---
     let search_entry = gtk::SearchEntry::builder()
@@ -755,6 +776,22 @@ fn build_ui(
     // --- Settings Page ---
     let settings_page = adw::PreferencesPage::new();
 
+    let config_group = adw::PreferencesGroup::builder()
+        .title("Configuration")
+        .build();
+    let config_path_row = plain_action_row("Config File", "—");
+    let config_mode_pill = gtk::Label::builder()
+        .label("Writable")
+        .valign(gtk::Align::Center)
+        .css_classes(["drive-pill", "pill-pinned"])
+        .build();
+    config_path_row.add_suffix(&config_mode_pill);
+    let config_target_row = plain_action_row("Linked Store Path", "—");
+    config_target_row.set_visible(false);
+    config_group.add(&config_path_row);
+    config_group.add(&config_target_row);
+    settings_page.add(&config_group);
+
     let appearance_group = adw::PreferencesGroup::builder()
         .title("Appearance")
         .build();
@@ -886,10 +923,30 @@ fn build_ui(
         .title("Local Cache")
         .description("Sparse 512 KiB HTTP Range blocks protected while pinned, dirty, or open.")
         .build();
+    let cache_dir_row = plain_action_row("Cache Location", "—");
+    let cache_dir_btn_box = gtk::Box::builder()
+        .orientation(gtk::Orientation::Horizontal)
+        .spacing(6)
+        .valign(gtk::Align::Center)
+        .build();
+    let cache_move_btn = gtk::Button::builder()
+        .label("Move…")
+        .tooltip_text("Relocate local cache folder (works across drives)")
+        .valign(gtk::Align::Center)
+        .build();
+    let cache_open_btn = gtk::Button::builder()
+        .label("Open")
+        .tooltip_text("Open local cache folder")
+        .valign(gtk::Align::Center)
+        .build();
+    cache_dir_btn_box.append(&cache_move_btn);
+    cache_dir_btn_box.append(&cache_open_btn);
+    cache_dir_row.add_suffix(&cache_dir_btn_box);
     let cache_total_row = plain_action_row("Total Cached", "—");
     let cache_pinned_row = plain_action_row("Pinned Offline", "—");
     let cache_dirty_row = plain_action_row("Dirty (Pending Upload)", "—");
     let cache_evictable_row = plain_action_row("Evictable", "—");
+    cache_group.add(&cache_dir_row);
     cache_group.add(&cache_total_row);
     cache_group.add(&cache_pinned_row);
     cache_group.add(&cache_dirty_row);
@@ -916,6 +973,8 @@ fn build_ui(
         preset_box.append(&btn);
         preset_buttons.push((btn, high_mb, low_mb));
     }
+    let preset_btn_widgets: Vec<gtk::Button> =
+        preset_buttons.iter().map(|(b, _, _)| b.clone()).collect();
     preset_row.add_suffix(&preset_box);
     cache_group.add(&preset_row);
 
@@ -970,6 +1029,7 @@ fn build_ui(
     let content_toolbar = adw::ToolbarView::new();
     content_toolbar.add_top_bar(&content_header);
     content_toolbar.add_top_bar(&auth_banner);
+    content_toolbar.add_top_bar(&config_banner);
     content_toolbar.set_content(Some(&stack));
 
     let content_page = adw::NavigationPage::builder()
@@ -1018,7 +1078,29 @@ fn build_ui(
         sidebar_list.select_row(Some(&first_row));
     }
 
-    let mut init_state = GuiState::new(socket_path.clone());
+    let local_cfg_status = inspect_config_path(&opts.config_path);
+    let local_cfg = Config::load_or_default(&opts.config_path).ok();
+    let initial_cfg_info = ConfigInfo {
+        config_path: local_cfg_status.config_path,
+        resolved_path: local_cfg_status.resolved_path,
+        read_only: local_cfg_status.read_only,
+        nix_managed: local_cfg_status.nix_managed,
+        reason: local_cfg_status.reason,
+        cache_dir: local_cfg
+            .as_ref()
+            .map(|c| c.cache_dir.clone())
+            .unwrap_or_else(default_cache_dir)
+            .to_string_lossy()
+            .into_owned(),
+        data_dir: local_cfg
+            .as_ref()
+            .map(|c| c.data_dir.clone())
+            .unwrap_or_else(default_data_dir)
+            .to_string_lossy()
+            .into_owned(),
+        managed_theme: local_cfg.and_then(|c| c.theme),
+    };
+    let mut init_state = GuiState::new(socket_path.clone()).with_config_info(initial_cfg_info);
     init_state.theme_mode = opts.initial_theme;
 
     let ctrl = Rc::new(Controller {
@@ -1030,6 +1112,7 @@ fn build_ui(
             content_title,
             account_dropdown,
             account_model,
+            add_account_btn,
             status_pill,
             sidebar_list,
             activity_badge,
@@ -1041,6 +1124,7 @@ fn build_ui(
             open_web_btn,
             pause_btn,
             auth_banner,
+            config_banner,
             search_toggle,
             search_bar,
             search_entry,
@@ -1052,6 +1136,7 @@ fn build_ui(
             files_inner_stack,
             files_status,
             files_list,
+            empty_add_backup_btn,
             backups_inner_stack,
             backups_box,
             activity_inner_stack,
@@ -1061,6 +1146,9 @@ fn build_ui(
             conflicts_box,
             deletions_inner_stack,
             deletions_box,
+            config_path_row,
+            config_mode_pill,
+            config_target_row,
             theme_row,
             account_email_row,
             account_mount_row,
@@ -1068,6 +1156,7 @@ fn build_ui(
             mount_move_btn,
             account_status_row,
             account_quota_row,
+            add_account_settings_btn,
             sign_out_btn,
             confirm_deletions_row,
             shared_drives_row,
@@ -1076,12 +1165,17 @@ fn build_ui(
             max_upload_spin,
             max_download_spin,
             apply_sync_btn,
+            cache_dir_row,
+            cache_move_btn,
+            cache_open_btn,
             cache_total_row,
             cache_pinned_row,
             cache_dirty_row,
             cache_evictable_row,
+            preset_buttons: preset_btn_widgets,
             high_spin,
             low_spin,
+            apply_limits_btn,
         },
         rt: rt.clone(),
         tx: tx.clone(),
@@ -1241,8 +1335,20 @@ fn build_ui(
     }
     {
         let c = ctrl.clone();
-        apply_limits_btn.connect_clicked(move |_| {
+        ctrl.widgets.apply_limits_btn.connect_clicked(move |_| {
             handle_message(&c, Message::ApplyCacheLimits);
+        });
+    }
+    {
+        let c = ctrl.clone();
+        ctrl.widgets.cache_move_btn.connect_clicked(move |_| {
+            handle_message(&c, Message::MoveCacheFolder);
+        });
+    }
+    {
+        let c = ctrl.clone();
+        ctrl.widgets.cache_open_btn.connect_clicked(move |_| {
+            handle_message(&c, Message::OpenCacheFolder);
         });
     }
     {
@@ -1253,19 +1359,19 @@ fn build_ui(
     }
     {
         let c = ctrl.clone();
-        add_account_btn.connect_clicked(move |_| {
+        ctrl.widgets.add_account_btn.connect_clicked(move |_| {
             handle_message(&c, Message::ShowConnectAccountDialog);
         });
     }
     {
         let c = ctrl.clone();
-        empty_add_backup_btn.connect_clicked(move |_| {
+        ctrl.widgets.empty_add_backup_btn.connect_clicked(move |_| {
             handle_message(&c, Message::AddBackupFolder);
         });
     }
     {
         let c = ctrl.clone();
-        add_account_settings_btn.connect_clicked(move |_| {
+        ctrl.widgets.add_account_settings_btn.connect_clicked(move |_| {
             handle_message(&c, Message::ShowConnectAccountDialog);
         });
     }
@@ -1612,6 +1718,9 @@ fn refresh_all(ctrl: &Controller) {
     spawn_ipc(ctrl, |c| async move {
         Message::CacheStatsLoaded(c.cache_stats(None).await.map_err(|e| e.to_string()))
     });
+    spawn_ipc(ctrl, |c| async move {
+        Message::ConfigInfoLoaded(c.config_info().await.map_err(|e| e.to_string()))
+    });
 }
 
 fn refresh_dir(ctrl: &Controller) {
@@ -1727,7 +1836,13 @@ fn handle_message(ctrl: &Rc<Controller>, msg: Message) {
             });
         }
         Message::ReauthenticateAccount => reauthenticate_active_account(ctrl),
-        Message::SignOutAccount => sign_out_active_account(ctrl),
+        Message::SignOutAccount => {
+            if ctrl.state.borrow().config_info.read_only {
+                show_toast(ctrl, "Configuration is read-only — remove account in your config file");
+            } else {
+                sign_out_active_account(ctrl);
+            }
+        }
         Message::UpdateAccountSettings {
             confirm_deletions,
             include_shared_drives,
@@ -1754,7 +1869,24 @@ fn handle_message(ctrl: &Rc<Controller>, msg: Message) {
                 Message::ActionDone(res)
             });
         }
-        Message::ShowConnectAccountDialog => show_connect_account_dialog(ctrl),
+        Message::ShowConnectAccountDialog => {
+            if ctrl.state.borrow().config_info.read_only {
+                show_toast(ctrl, "Configuration is read-only — declare accounts in your config file");
+            } else {
+                show_connect_account_dialog(ctrl);
+            }
+        }
+        Message::ConfigInfoLoaded(Ok(ref info)) => {
+            if info.read_only {
+                if let Some(pref) = info
+                    .managed_theme
+                    .as_deref()
+                    .and_then(ThemePreference::from_str_opt)
+                {
+                    apply_color_scheme(pref);
+                }
+            }
+        }
         Message::StatusLoaded(Ok(ref accounts)) => {
             for acc in accounts {
                 let was = prev_auth.get(&acc.account_id).copied().unwrap_or(false);
@@ -2061,6 +2193,54 @@ fn handle_message(ctrl: &Rc<Controller>, msg: Message) {
                 Message::Pruned(c.cache_prune(acc, None).await.map_err(|e| e.to_string()))
             });
         }
+        Message::MoveCacheFolder => {
+            let dialog = gtk::FileDialog::builder()
+                .title("Choose New Local Cache Folder")
+                .modal(true)
+                .build();
+            let cache_parent = PathBuf::from(&ctrl.state.borrow().config_info.cache_dir)
+                .parent()
+                .map(PathBuf::from)
+                .filter(|p| p.exists());
+            if let Some(parent) = cache_parent {
+                dialog.set_initial_folder(Some(&gtk::gio::File::for_path(parent)));
+            }
+            let c = ctrl.clone();
+            dialog.select_folder(
+                Some(&ctrl.window),
+                gtk::gio::Cancellable::NONE,
+                move |res| {
+                    if let Ok(file) = res {
+                        if let Some(path) = file.path() {
+                            handle_message(&c, Message::MoveCacheConfirmed(path));
+                        }
+                    }
+                },
+            );
+        }
+        Message::MoveCacheConfirmed(new_path) => {
+            let path_str = new_path.to_string_lossy().into_owned();
+            show_toast(ctrl, "Moving local cache…");
+            spawn_ipc(ctrl, move |c| async move {
+                let res = c
+                    .move_cache(path_str.clone())
+                    .await
+                    .map(|_| format!("Moved local cache to {path_str}"))
+                    .map_err(|e| e.to_string());
+                Message::ActionDone(res)
+            });
+        }
+        Message::OpenCacheFolder => {
+            let cache_dir = ctrl.state.borrow().config_info.cache_dir.clone();
+            if cache_dir.is_empty() {
+                show_toast(ctrl, "Cache folder path unavailable");
+            } else {
+                match std::process::Command::new("xdg-open").arg(&cache_dir).spawn() {
+                    Ok(_) => show_toast(ctrl, &format!("Opened {cache_dir}")),
+                    Err(e) => show_toast(ctrl, &format!("Could not open folder: {e}")),
+                }
+            }
+        }
         Message::OpenMountFolder => {
             let maybe_mnt = ctrl
                 .state
@@ -2163,6 +2343,28 @@ fn render(ctrl: &Rc<Controller>) {
         .active_account_status()
         .is_some_and(|a| a.auth_required);
     w.auth_banner.set_revealed(active_auth_required);
+
+    let cfg_ro = st.config_info.read_only;
+    let ro_tip = if st.config_info.nix_managed {
+        "Managed declaratively via Nix configuration"
+    } else {
+        "Configuration file is read-only"
+    };
+    if cfg_ro {
+        w.config_banner.set_title(if st.config_info.nix_managed {
+            "Managed by Nix (read-only) — edit your Nix configuration to change settings"
+        } else {
+            "Configuration file is read-only — editing settings is disabled"
+        });
+    }
+    w.config_banner
+        .set_revealed(cfg_ro && matches!(st.tab, Tab::Settings | Tab::Backups));
+    w.add_account_btn.set_sensitive(!cfg_ro);
+    w.add_account_btn.set_tooltip_text(Some(if cfg_ro {
+        ro_tip
+    } else {
+        "Connect Google Account"
+    }));
     let (pill_text, pill_class) = if !st.connected {
         ("Disconnected", "pill-muted")
     } else if active_auth_required {
@@ -2461,6 +2663,17 @@ fn build_file_row(
 }
 
 fn render_backups_view(ctrl: &Rc<Controller>, st: &GuiState) {
+    let editable = !st.config_info.read_only;
+    let ro_tip = if st.config_info.nix_managed {
+        "Managed declaratively via Nix configuration"
+    } else {
+        "Configuration file is read-only"
+    };
+    ctrl.widgets.empty_add_backup_btn.set_sensitive(editable);
+    ctrl.widgets
+        .empty_add_backup_btn
+        .set_tooltip_text(if editable { None } else { Some(ro_tip) });
+
     clear_box(&ctrl.widgets.backups_box);
     if st.backups.is_empty() {
         ctrl.widgets.backups_inner_stack.set_visible_child_name("empty");
@@ -2484,6 +2697,12 @@ fn render_backups_view(ctrl: &Rc<Controller>, st: &GuiState) {
     let add_btn = gtk::Button::builder()
         .label("Add Local Folder…")
         .css_classes(["suggested-action"])
+        .sensitive(editable)
+        .tooltip_text(if editable {
+            "Back up a local folder to My Drive"
+        } else {
+            ro_tip
+        })
         .build();
     {
         let c = ctrl.clone();
@@ -2539,7 +2758,12 @@ fn render_backups_view(ctrl: &Rc<Controller>, st: &GuiState) {
             .icon_name("document-edit-symbolic")
             .css_classes(["flat"])
             .valign(gtk::Align::Center)
-            .tooltip_text("Edit backup folder & exclude patterns")
+            .sensitive(editable)
+            .tooltip_text(if editable {
+                "Edit backup folder & exclude patterns"
+            } else {
+                ro_tip
+            })
             .build();
         {
             let c = ctrl.clone();
@@ -2551,7 +2775,12 @@ fn render_backups_view(ctrl: &Rc<Controller>, st: &GuiState) {
         let sw = gtk::Switch::builder()
             .active(b.enabled)
             .valign(gtk::Align::Center)
-            .tooltip_text("Enable or pause folder backup")
+            .sensitive(editable)
+            .tooltip_text(if editable {
+                "Enable or pause folder backup"
+            } else {
+                ro_tip
+            })
             .build();
         {
             let c = ctrl.clone();
@@ -2573,7 +2802,12 @@ fn render_backups_view(ctrl: &Rc<Controller>, st: &GuiState) {
             .icon_name("user-trash-symbolic")
             .css_classes(["flat"])
             .valign(gtk::Align::Center)
-            .tooltip_text("Stop backing up folder (keeps files on Drive)")
+            .sensitive(editable)
+            .tooltip_text(if editable {
+                "Stop backing up folder (keeps files on Drive)"
+            } else {
+                ro_tip
+            })
             .build();
         {
             let c = ctrl.clone();
@@ -2884,18 +3118,93 @@ fn render_deletions_view(ctrl: &Rc<Controller>, st: &GuiState) {
 }
 
 fn render_settings_view(st: &GuiState, w: &Widgets) {
+    let editable = !st.config_info.read_only;
+    let ro_tip = if st.config_info.nix_managed {
+        "Managed declaratively via Nix configuration"
+    } else {
+        "Configuration file is read-only"
+    };
+
+    w.config_path_row.set_subtitle(if st.config_info.config_path.is_empty() {
+        "—"
+    } else {
+        st.config_info.config_path.as_str()
+    });
+    if st.config_info.nix_managed {
+        set_pill(&w.config_mode_pill, "Nix (Read-Only)", "pill-cached");
+    } else if st.config_info.read_only {
+        set_pill(&w.config_mode_pill, "Read-Only", "pill-dirty");
+    } else {
+        set_pill(&w.config_mode_pill, "Writable", "pill-pinned");
+    }
+    if let Some(ref resolved) = st.config_info.resolved_path {
+        if resolved != &st.config_info.config_path {
+            w.config_target_row.set_subtitle(resolved);
+            w.config_target_row.set_visible(true);
+        } else {
+            w.config_target_row.set_visible(false);
+        }
+    } else {
+        w.config_target_row.set_visible(false);
+    }
+
+    let theme_locked = !editable && st.config_info.managed_theme.is_some();
+    w.theme_row.set_sensitive(!theme_locked);
+    w.theme_row.set_tooltip_text(if theme_locked {
+        Some(ro_tip)
+    } else {
+        None
+    });
     w.theme_row.set_selected(st.theme_mode.to_index());
+
     let has_account = st.active_account_status().is_some();
     w.mount_open_btn.set_sensitive(has_account);
-    w.mount_move_btn.set_sensitive(has_account);
-    w.sign_out_btn.set_sensitive(has_account);
-    w.confirm_deletions_row.set_sensitive(has_account);
-    w.shared_drives_row.set_sensitive(has_account);
-    w.shared_with_me_row.set_sensitive(has_account);
-    w.poll_interval_spin.set_sensitive(has_account);
-    w.max_upload_spin.set_sensitive(has_account);
-    w.max_download_spin.set_sensitive(has_account);
-    w.apply_sync_btn.set_sensitive(has_account);
+    w.mount_move_btn.set_sensitive(has_account && editable);
+    w.mount_move_btn.set_tooltip_text(Some(if editable {
+        "Relocate Google Drive folder"
+    } else {
+        ro_tip
+    }));
+    w.add_account_settings_btn.set_sensitive(editable);
+    w.add_account_settings_btn
+        .set_tooltip_text(if editable { None } else { Some(ro_tip) });
+    w.sign_out_btn.set_sensitive(has_account && editable);
+    w.sign_out_btn
+        .set_tooltip_text(if editable { None } else { Some(ro_tip) });
+
+    let acc_editable = has_account && editable;
+    w.confirm_deletions_row.set_sensitive(acc_editable);
+    w.shared_drives_row.set_sensitive(acc_editable);
+    w.shared_with_me_row.set_sensitive(acc_editable);
+    w.poll_interval_spin.set_sensitive(acc_editable);
+    w.max_upload_spin.set_sensitive(acc_editable);
+    w.max_download_spin.set_sensitive(acc_editable);
+    w.apply_sync_btn.set_sensitive(acc_editable);
+    w.apply_sync_btn
+        .set_tooltip_text(if editable { None } else { Some(ro_tip) });
+
+    w.cache_dir_row.set_subtitle(if st.config_info.cache_dir.is_empty() {
+        "—"
+    } else {
+        st.config_info.cache_dir.as_str()
+    });
+    w.cache_open_btn
+        .set_sensitive(!st.config_info.cache_dir.is_empty());
+    w.cache_move_btn.set_sensitive(editable);
+    w.cache_move_btn.set_tooltip_text(Some(if editable {
+        "Relocate local cache folder (works across drives)"
+    } else {
+        ro_tip
+    }));
+    for btn in &w.preset_buttons {
+        btn.set_sensitive(editable);
+        btn.set_tooltip_text(if editable { None } else { Some(ro_tip) });
+    }
+    w.high_spin.set_sensitive(editable);
+    w.low_spin.set_sensitive(editable);
+    w.apply_limits_btn.set_sensitive(editable);
+    w.apply_limits_btn
+        .set_tooltip_text(if editable { None } else { Some(ro_tip) });
 
     if let Some(acc) = st.active_account_status() {
         w.account_email_row.set_subtitle(if acc.email.is_empty() {
@@ -3234,15 +3543,37 @@ fn reauthenticate_active_account(ctrl: &Rc<Controller>) {
         .and_then(|c| c.accounts.iter().find(|a| a.id == account_id))
         .cloned();
     let Some(acc_cfg) = acc_cfg else {
-        show_toast(ctrl, "Account config not found — connect account again");
-        show_connect_account_dialog(ctrl);
+        if ctrl.state.borrow().config_info.read_only {
+            show_toast(ctrl, "Account not found in read-only configuration");
+        } else {
+            show_toast(ctrl, "Account config not found — connect account again");
+            show_connect_account_dialog(ctrl);
+        }
         return;
     };
-    if acc_cfg.oauth_client_id.trim().is_empty() {
-        show_toast(ctrl, "Missing OAuth Client ID — connect account again");
-        show_connect_account_dialog(ctrl);
-        return;
-    }
+    let client_id = match acc_cfg.resolved_oauth_client_id() {
+        Ok(id) if !id.is_empty() => id,
+        Ok(_) => {
+            if ctrl.state.borrow().config_info.read_only {
+                show_toast(ctrl, "Missing OAuth Client ID in read-only config");
+            } else {
+                show_toast(ctrl, "Missing OAuth Client ID — connect account again");
+                show_connect_account_dialog(ctrl);
+            }
+            return;
+        }
+        Err(e) => {
+            show_toast(ctrl, &format!("OAuth Client ID error: {e}"));
+            return;
+        }
+    };
+    let client_secret = match acc_cfg.resolved_oauth_client_secret() {
+        Ok(s) => s,
+        Err(e) => {
+            show_toast(ctrl, &format!("OAuth Client Secret error: {e}"));
+            return;
+        }
+    };
 
     show_toast(ctrl, "Opening browser to sign in again…");
     let sock = ctrl.state.borrow().socket_path.clone();
@@ -3261,8 +3592,8 @@ fn reauthenticate_active_account(ctrl: &Rc<Controller>) {
                 &http,
                 &acc_cfg.oauth_base_url,
                 None,
-                &acc_cfg.oauth_client_id,
-                acc_cfg.oauth_client_secret.as_deref(),
+                &client_id,
+                client_secret.as_deref(),
                 &acc_cfg.id,
                 creds.as_ref(),
                 true,
@@ -3272,7 +3603,6 @@ fn reauthenticate_active_account(ctrl: &Rc<Controller>) {
             .await
             .map_err(|e| e.to_string())?;
             let client = IpcClient::new(sock);
-            let _ = client.reload_config().await;
             let _ = client.sync_now(Some(acc_cfg.id.clone())).await;
             Ok(format!("Signed in again as '{}'", acc_cfg.id))
         }
