@@ -13,6 +13,7 @@ clap.workspace = true
 driveway-core.workspace = true
 driveway-ipc.workspace = true
 driveway-gdrive.workspace = true
+driveway-store.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 

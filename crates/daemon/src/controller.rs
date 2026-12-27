@@ -15,7 +15,8 @@ use tracing::{info, warn};
 
 use driveway_cache::BlockCache;
 use driveway_core::config::{
-    default_backup_remote_path, make_backup_id, AccountConfig, BackupFolderConfig, Config,
+    default_backup_remote_path, expand_tilde_path, inspect_config_path, make_backup_id,
+    move_dir_contents, AccountConfig, BackupFolderConfig, Config,
 };
 use driveway_core::credentials::{CredentialStore, FileCredentialStore};
 use driveway_core::error::{CoreError, CoreResult};
@@ -27,8 +28,8 @@ use driveway_gdrive::{
     build_http_client_for_url, GDriveClient, KeyringCredentialStore, RetryPolicy, TokenManager,
 };
 use driveway_ipc::{
-    AccountStatus, BackupFolderStatus, CacheStatsReport, DaemonService, IpcEvent, IpcRequest,
-    IpcResponse, NodeSummary, PruneResult,
+    AccountStatus, BackupFolderStatus, CacheStatsReport, ConfigInfo, DaemonService, IpcEvent,
+    IpcRequest, IpcResponse, NodeSummary, PruneResult,
 };
 use driveway_store::{BackupFileRow, NodeRow, Store, UploadOpKind};
 use driveway_sync::{SyncEngine, SyncEvent, TransferTracker};
@@ -260,11 +261,50 @@ impl DaemonController {
         }
     }
 
+    pub fn config_info(&self) -> ConfigInfo {
+        let cfg = self.config.lock().unwrap();
+        let status = match self.config_path {
+            Some(ref path) => inspect_config_path(path),
+            None => driveway_core::config::ConfigStatus {
+                config_path: String::new(),
+                resolved_path: None,
+                read_only: false,
+                nix_managed: false,
+                reason: None,
+            },
+        };
+        ConfigInfo {
+            config_path: status.config_path,
+            resolved_path: status.resolved_path,
+            read_only: status.read_only,
+            nix_managed: status.nix_managed,
+            reason: status.reason,
+            cache_dir: cfg.cache_dir.to_string_lossy().into_owned(),
+            data_dir: cfg.data_dir.to_string_lossy().into_owned(),
+            managed_theme: cfg.theme.clone(),
+        }
+    }
+
+    fn ensure_config_writable(&self) -> CoreResult<()> {
+        if let Some(ref path) = self.config_path {
+            let status = inspect_config_path(path);
+            if status.read_only {
+                return Err(CoreError::ReadOnlyConfig(
+                    status
+                        .reason
+                        .unwrap_or_else(|| "configuration file is read-only".into()),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub async fn move_mount(
         &self,
         account_id: Option<&str>,
         raw_new_mount: PathBuf,
     ) -> CoreResult<PathBuf> {
+        self.ensure_config_writable()?;
         let rt = self.resolve_one(account_id)?;
         let new_path = expand_tilde_path(&raw_new_mount);
         if new_path.as_os_str().is_empty() {
@@ -334,6 +374,101 @@ impl DaemonController {
         Ok(new_path)
     }
 
+    pub async fn move_cache(&self, raw_new_cache_dir: PathBuf) -> CoreResult<PathBuf> {
+        self.ensure_config_writable()?;
+        let new_path = expand_tilde_path(&raw_new_cache_dir);
+        if new_path.as_os_str().is_empty() {
+            return Err(CoreError::InvalidConfig(
+                "new cache directory cannot be empty".into(),
+            ));
+        }
+        let old_cache_dir = self.config.lock().unwrap().cache_dir.clone();
+        if new_path == old_cache_dir {
+            return Ok(new_path);
+        }
+        if new_path.exists() && !new_path.is_dir() {
+            return Err(CoreError::InvalidConfig(format!(
+                "{} exists and is not a directory",
+                new_path.display()
+            )));
+        }
+        if new_path.starts_with(&old_cache_dir) {
+            return Err(CoreError::InvalidConfig(
+                "new cache directory cannot be inside the current cache directory".into(),
+            ));
+        }
+        let targets = self.resolve_targets(None)?;
+        for rt in &targets {
+            let mnt_raw = rt.mount_point();
+            let mnt = std::fs::canonicalize(&mnt_raw).unwrap_or(mnt_raw);
+            let new_canon = std::fs::canonicalize(&new_path).unwrap_or_else(|_| new_path.clone());
+            if new_canon.starts_with(&mnt) || mnt.starts_with(&new_canon) {
+                return Err(CoreError::InvalidConfig(format!(
+                    "cache directory {} cannot overlap Google Drive mount point {}",
+                    new_path.display(),
+                    mnt.display()
+                )));
+            }
+        }
+
+        let prev_paused: Vec<(Arc<AccountRuntime>, bool)> = targets
+            .iter()
+            .map(|rt| {
+                let was = rt.engine.tracker().is_paused();
+                rt.engine.tracker().set_paused(true);
+                (rt.clone(), was)
+            })
+            .collect();
+
+        let move_res: CoreResult<()> = async {
+            std::fs::create_dir_all(&new_path)?;
+            for rt in &targets {
+                let _backup_guard = rt.backup_scan_lock.lock().await;
+                let _ = rt.cache.flush_touches().await;
+                let old_acc_cache = rt.cache.cache_dir();
+                let new_acc_cache = new_path.join("accounts").join(&rt.account_id);
+                let old_bg = old_acc_cache.clone();
+                let new_bg = new_acc_cache.clone();
+                tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+                    std::fs::create_dir_all(&new_bg)?;
+                    if old_bg.exists() && old_bg != new_bg {
+                        move_dir_contents(&old_bg, &new_bg)?;
+                        let _ = std::fs::remove_dir(&old_bg);
+                    }
+                    Ok(())
+                })
+                .await
+                .map_err(|e| CoreError::Other(format!("cache move task failed: {e}")))??;
+
+                rt.cache.set_cache_dir(new_acc_cache.clone())?;
+                rt.store.rewrite_cache_path_prefix(
+                    &old_acc_cache.to_string_lossy(),
+                    &new_acc_cache.to_string_lossy(),
+                )?;
+            }
+            let _ = std::fs::remove_dir(old_cache_dir.join("accounts"));
+            let _ = std::fs::remove_dir(&old_cache_dir);
+            Ok(())
+        }
+        .await;
+
+        for (rt, was_paused) in prev_paused {
+            rt.engine.tracker().set_paused(was_paused);
+        }
+        move_res?;
+
+        let updated_cfg = {
+            let mut cfg = self.config.lock().unwrap();
+            cfg.cache_dir = new_path.clone();
+            cfg.clone()
+        };
+        if let Some(ref path) = self.config_path {
+            updated_cfg.save(path)?;
+        }
+        let _ = self.events.send(IpcEvent::AccountsChanged);
+        Ok(new_path)
+    }
+
     pub fn run_all_background(self: &Arc<Self>, cancel: CancellationToken) {
         *self.background_cancel.lock().unwrap() = Some(cancel.clone());
         let targets = self.resolve_targets(None).unwrap_or_default();
@@ -399,6 +534,13 @@ impl DaemonController {
                         new_cfg.cache_high_watermark_bytes,
                         new_cfg.cache_low_watermark_bytes,
                     );
+                    rt.set_confirm_deletions(acc.confirm_deletions);
+                    rt.engine
+                        .set_shared_options(acc.include_shared_drives, acc.include_shared_with_me);
+                    rt.engine
+                        .set_poll_interval_secs(new_cfg.poll_interval_secs.max(5));
+                    rt.engine.set_upload_limit_kbps(new_cfg.max_upload_kbps);
+                    rt.cache.set_download_limit_kbps(new_cfg.max_download_kbps);
                     rt.set_backup_folders(acc.backup_folders.clone());
                 }
                 continue;
@@ -482,6 +624,7 @@ impl DaemonController {
         mirror_deletions: bool,
         excludes: Option<Vec<String>>,
     ) -> CoreResult<BackupFolderStatus> {
+        self.ensure_config_writable()?;
         let rt = self.resolve_one(account_id)?;
         let expanded = expand_tilde_path(&raw_local_path);
         let local_path = std::fs::canonicalize(&expanded).unwrap_or(expanded);
@@ -549,6 +692,7 @@ impl DaemonController {
         mirror_deletions: Option<bool>,
         excludes: Option<Vec<String>>,
     ) -> CoreResult<BackupFolderStatus> {
+        self.ensure_config_writable()?;
         let rt = self.resolve_one(account_id)?;
         let mut list = rt.backup_folders();
         let entry = list
@@ -572,6 +716,7 @@ impl DaemonController {
     }
 
     pub fn remove_backup(&self, account_id: Option<&str>, backup_id: &str) -> CoreResult<()> {
+        self.ensure_config_writable()?;
         let rt = self.resolve_one(account_id)?;
         let mut list = rt.backup_folders();
         let before = list.len();
@@ -593,6 +738,7 @@ impl DaemonController {
         backup_id: &str,
         enabled: bool,
     ) -> CoreResult<()> {
+        self.ensure_config_writable()?;
         let rt = self.resolve_one(account_id)?;
         let mut list = rt.backup_folders();
         let entry = list
@@ -714,11 +860,13 @@ fn build_account_runtime(
 
     let store = Store::open(&data_dir.join("metadata.db"))?;
     let http = build_http_client_for_url(&acc.api_base_url)?;
+    let client_id = acc.resolved_oauth_client_id()?;
+    let client_secret = acc.resolved_oauth_client_secret()?;
     let tokens = Arc::new(TokenManager::new(
         http.clone(),
         acc.oauth_base_url.clone(),
-        acc.oauth_client_id.clone(),
-        acc.oauth_client_secret.clone(),
+        client_id,
+        client_secret,
         acc.id.clone(),
         creds,
     ));
@@ -1036,6 +1184,7 @@ impl DaemonController {
                 high_watermark_bytes,
                 low_watermark_bytes,
             } => {
+                self.ensure_config_writable()?;
                 if low_watermark_bytes > high_watermark_bytes {
                     return Err(CoreError::InvalidConfig(
                         "low watermark must be <= high watermark".into(),
@@ -1056,6 +1205,11 @@ impl DaemonController {
                 }
                 Ok(IpcResponse::Ok)
             }
+            IpcRequest::MoveCache { new_cache_dir } => {
+                self.move_cache(PathBuf::from(new_cache_dir)).await?;
+                Ok(IpcResponse::Ok)
+            }
+            IpcRequest::ConfigInfo => Ok(IpcResponse::ConfigInfo(self.config_info())),
             IpcRequest::ReloadConfig => {
                 self.reload_config().await?;
                 Ok(IpcResponse::Ok)
@@ -1166,6 +1320,7 @@ impl DaemonController {
                 max_upload_kbps,
                 max_download_kbps,
             } => {
+                self.ensure_config_writable()?;
                 let rt = self.resolve_one(account_id.as_deref())?;
                 if let Some(cd) = confirm_deletions {
                     rt.set_confirm_deletions(cd);
@@ -1246,20 +1401,6 @@ fn node_to_summary(store: &Store, c: NodeRow) -> CoreResult<NodeSummary> {
         revision_id: c.revision_id,
         cached_bytes,
     })
-}
-
-fn expand_tilde_path(path: &Path) -> PathBuf {
-    let s = path.to_string_lossy();
-    if let Some(rest) = s.strip_prefix("~/") {
-        if let Some(home) = std::env::var_os("HOME") {
-            return PathBuf::from(home).join(rest);
-        }
-    } else if s == "~" {
-        if let Some(home) = std::env::var_os("HOME") {
-            return PathBuf::from(home);
-        }
-    }
-    path.to_path_buf()
 }
 
 /// Scans an **unmounted** mount point directory for real files/folders created while

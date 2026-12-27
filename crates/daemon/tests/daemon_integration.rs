@@ -820,3 +820,245 @@ async fn local_folder_backup_syncs_new_and_modified_files_without_touching_origi
     cancel.cancel();
     task.await.unwrap();
 }
+
+#[tokio::test]
+async fn move_cache_relocates_chunks_and_rewrites_staging_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = MockGDriveServer::start().await;
+    srv.seed_file("doc", &srv.root_id(), "hello.bin", vec![9u8; 2048], true);
+
+    let creds = Arc::new(MemoryCredentialStore::new());
+    creds
+        .save_tokens(
+            "acc1",
+            &OAuthTokens {
+                access_token: "tok".into(),
+                refresh_token: "ref".into(),
+                expires_at: Utc::now().timestamp() + 3600,
+            },
+        )
+        .await
+        .unwrap();
+
+    let old_cache = dir.path().join("old-cache");
+    let new_cache = dir.path().join("new-cache");
+    let cfg_path = dir.path().join("config.toml");
+    let sock = dir.path().join("d.sock");
+    let cfg = Config {
+        cache_dir: old_cache.clone(),
+        data_dir: dir.path().join("data"),
+        ipc_socket_path: sock.clone(),
+        chunk_size_bytes: 512,
+        upload_chunk_bytes: 256 * 1024,
+        poll_interval_secs: 60,
+        upload_concurrency: 2,
+        max_upload_kbps: 0,
+        max_download_kbps: 0,
+        theme: None,
+        cache_high_watermark_bytes: 1024 * 1024,
+        cache_low_watermark_bytes: 512 * 1024,
+        accounts: vec![AccountConfig {
+            id: "acc1".into(),
+            email: "u@example.com".into(),
+            mount_point: dir.path().join("mnt"),
+            oauth_client_id: "cid".into(),
+            oauth_client_id_file: None,
+            oauth_client_secret: None,
+            oauth_client_secret_file: None,
+            api_base_url: srv.base_url(),
+            oauth_base_url: srv.base_url(),
+            include_shared_drives: true,
+            include_shared_with_me: true,
+            read_only: false,
+            use_file_keyring: false,
+            confirm_deletions: true,
+            backup_folders: Vec::new(),
+        }],
+    };
+    cfg.save(&cfg_path).unwrap();
+
+    let controller = Arc::new(
+        DaemonController::from_config_with_path(
+            &cfg,
+            Some(cfg_path.clone()),
+            RetryPolicy::fast_for_tests(),
+            Some(creds),
+        )
+        .unwrap(),
+    );
+    controller.initial_sync_all().await;
+
+    let rt = controller.account("acc1").unwrap();
+    let node = rt.store.resolve_path("/hello.bin").unwrap().unwrap();
+    let before = rt.cache.read_at(node.inode, 0, 512).await.unwrap();
+    let old_staging = rt.cache.dirty_staging_path(node.inode, node.generation);
+    rt.store
+        .insert_conflict(
+            node.inode,
+            "doc",
+            "/hello.bin",
+            Some("l"),
+            Some("r"),
+            Some("v1"),
+            Some("v2"),
+            &old_staging.to_string_lossy(),
+        )
+        .unwrap();
+    let reqs_before = srv.recorded_requests().len();
+
+    let server = IpcServer::new(sock.clone(), controller.clone());
+    let listener = server.bind().unwrap();
+    let cancel = CancellationToken::new();
+    let c2 = cancel.clone();
+    let task = tokio::spawn(async move { server.serve_listener(listener, c2).await.unwrap() });
+
+    let client = IpcClient::new(sock);
+    client
+        .move_cache(new_cache.to_string_lossy().into_owned())
+        .await
+        .unwrap();
+
+    let info = client.config_info().await.unwrap();
+    assert_eq!(info.cache_dir, new_cache.to_string_lossy());
+    assert_eq!(Config::load(&cfg_path).unwrap().cache_dir, new_cache);
+
+    let conflicts = rt.store.list_open_conflicts().unwrap();
+    assert!(conflicts[0]
+        .staging_path
+        .starts_with(&new_cache.to_string_lossy().into_owned()));
+
+    // Cached chunk still readable from the new directory with zero extra network calls.
+    let after = rt.cache.read_at(node.inode, 0, 512).await.unwrap();
+    assert_eq!(after, before);
+    assert_eq!(srv.recorded_requests().len(), reqs_before);
+
+    cancel.cancel();
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn read_only_config_blocks_mutations_and_exposes_config_info() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = MockGDriveServer::start().await;
+    let creds = Arc::new(MemoryCredentialStore::new());
+    creds
+        .save_tokens(
+            "acc1",
+            &OAuthTokens {
+                access_token: "tok".into(),
+                refresh_token: "ref".into(),
+                expires_at: Utc::now().timestamp() + 3600,
+            },
+        )
+        .await
+        .unwrap();
+
+    let cfg_path = dir.path().join("config.toml");
+    let sock = dir.path().join("d.sock");
+    let backup_dir = dir.path().join("bk");
+    std::fs::create_dir_all(&backup_dir).unwrap();
+    let cfg = Config {
+        cache_dir: dir.path().join("cache"),
+        data_dir: dir.path().join("data"),
+        ipc_socket_path: sock.clone(),
+        chunk_size_bytes: 512,
+        upload_chunk_bytes: 256 * 1024,
+        poll_interval_secs: 60,
+        upload_concurrency: 2,
+        max_upload_kbps: 0,
+        max_download_kbps: 0,
+        theme: Some("dark".into()),
+        cache_high_watermark_bytes: 1024 * 1024,
+        cache_low_watermark_bytes: 512 * 1024,
+        accounts: vec![AccountConfig {
+            id: "acc1".into(),
+            email: "u@example.com".into(),
+            mount_point: dir.path().join("mnt"),
+            oauth_client_id: "cid".into(),
+            oauth_client_id_file: None,
+            oauth_client_secret: None,
+            oauth_client_secret_file: None,
+            api_base_url: srv.base_url(),
+            oauth_base_url: srv.base_url(),
+            include_shared_drives: true,
+            include_shared_with_me: true,
+            read_only: false,
+            use_file_keyring: false,
+            confirm_deletions: true,
+            backup_folders: Vec::new(),
+        }],
+    };
+    cfg.save(&cfg_path).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o444)).unwrap();
+    }
+
+    let controller = Arc::new(
+        DaemonController::from_config_with_path(
+            &cfg,
+            Some(cfg_path.clone()),
+            RetryPolicy::fast_for_tests(),
+            Some(creds),
+        )
+        .unwrap(),
+    );
+    controller.initial_sync_all().await;
+
+    let server = IpcServer::new(sock.clone(), controller);
+    let listener = server.bind().unwrap();
+    let cancel = CancellationToken::new();
+    let c2 = cancel.clone();
+    let task = tokio::spawn(async move { server.serve_listener(listener, c2).await.unwrap() });
+
+    let client = IpcClient::new(sock);
+    let info = client.config_info().await.unwrap();
+    assert!(info.read_only);
+    assert_eq!(info.managed_theme.as_deref(), Some("dark"));
+
+    let e1 = client.set_cache_limits(2048, 1024).await.unwrap_err().to_string();
+    assert!(e1.contains("read-only"));
+    let e2 = client
+        .move_mount(Some("acc1".into()), dir.path().join("mnt2").to_string_lossy().into_owned())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(e2.contains("read-only"));
+    let e3 = client
+        .move_cache(dir.path().join("cache2").to_string_lossy().into_owned())
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(e3.contains("read-only"));
+    let e4 = client
+        .update_account_settings(Some("acc1".into()), Some(false), None, None, None, None, None)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(e4.contains("read-only"));
+    let e5 = client
+        .add_backup(
+            Some("acc1".into()),
+            backup_dir.to_string_lossy().into_owned(),
+            None,
+            false,
+            None,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(e5.contains("read-only"));
+
+    // Runtime actions still succeed on a read-only config.
+    client.sync_now(Some("acc1".into())).await.unwrap();
+    client.cache_prune(Some("acc1".into()), Some(0)).await.unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o644));
+    }
+    cancel.cancel();
+    task.await.unwrap();
+}

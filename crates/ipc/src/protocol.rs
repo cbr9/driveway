@@ -104,6 +104,21 @@ pub struct PruneResult {
     pub removed_chunks: usize,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigInfo {
+    pub config_path: String,
+    #[serde(default)]
+    pub resolved_path: Option<String>,
+    pub read_only: bool,
+    pub nix_managed: bool,
+    #[serde(default)]
+    pub reason: Option<String>,
+    pub cache_dir: String,
+    pub data_dir: String,
+    #[serde(default)]
+    pub managed_theme: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum IpcRequest {
@@ -153,6 +168,10 @@ pub enum IpcRequest {
         high_watermark_bytes: u64,
         low_watermark_bytes: u64,
     },
+    MoveCache {
+        new_cache_dir: String,
+    },
+    ConfigInfo,
     SyncNow {
         account_id: Option<String>,
     },
@@ -232,6 +251,7 @@ pub enum IpcResponse {
     BackupAdded { backup: BackupFolderStatus },
     CacheStats { stats: Vec<CacheStatsReport> },
     Pruned(PruneResult),
+    ConfigInfo(ConfigInfo),
     Subscribed,
 }
 

@@ -4,10 +4,12 @@ use std::sync::Arc;
 use clap::{Parser, Subcommand, ValueEnum};
 
 use driveway_core::config::{
-    default_backup_remote_path, default_config_path, make_backup_id, AccountConfig,
-    BackupFolderConfig, Config, DEFAULT_API_BASE_URL, DEFAULT_OAUTH_BASE_URL,
+    default_backup_remote_path, default_config_path, expand_tilde_path, inspect_config_path,
+    make_backup_id, move_dir_contents, AccountConfig, BackupFolderConfig, Config,
+    DEFAULT_API_BASE_URL, DEFAULT_OAUTH_BASE_URL,
 };
 use driveway_core::credentials::{CredentialStore, FileCredentialStore};
+use driveway_core::error::CoreError;
 use driveway_core::model::{ConflictResolution, PendingDeletionAction};
 use driveway_ipc::IpcClient;
 use driveway_gdrive::{
@@ -34,7 +36,7 @@ pub struct Cli {
 pub enum Command {
     Login {
         #[arg(long)]
-        client_id: String,
+        client_id: Option<String>,
         #[arg(long)]
         client_secret: Option<String>,
         #[arg(long)]
@@ -50,6 +52,7 @@ pub enum Command {
         #[arg(long)]
         account: Option<String>,
     },
+    Config,
     Status {
         #[arg(long)]
         account: Option<String>,
@@ -217,6 +220,9 @@ pub enum CacheAction {
         #[arg(long)]
         low_mb: u64,
     },
+    Move {
+        new_path: PathBuf,
+    },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -251,56 +257,113 @@ pub async fn run_cli(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
             file_keyring,
             open_browser,
         } => {
-            let creds: Arc<dyn CredentialStore> = if file_keyring {
+            let cfg_status = inspect_config_path(&cfg_path);
+            let existing = cfg.accounts.iter().find(|a| a.id == account).or_else(|| {
+                if cfg_status.read_only && account == "default" {
+                    cfg.accounts.first()
+                } else {
+                    None
+                }
+            });
+            let target_id = existing
+                .map(|a| a.id.clone())
+                .unwrap_or_else(|| account.clone());
+            if cfg_status.read_only && existing.is_none() {
+                return Err(format!(
+                    "configuration is read-only ({}): account '{account}' must be declared in {} first",
+                    cfg_status.reason.as_deref().unwrap_or("read-only"),
+                    cfg_path.display()
+                )
+                .into());
+            }
+            let resolved_client_id = if let Some(cid) = client_id {
+                cid
+            } else if let Some(acc) = existing {
+                acc.resolved_oauth_client_id()?
+            } else {
+                return Err("--client-id is required when adding a new account".into());
+            };
+            let resolved_secret = if client_secret.is_some() {
+                client_secret
+            } else if let Some(acc) = existing {
+                acc.resolved_oauth_client_secret()?
+            } else {
+                None
+            };
+            let use_file = file_keyring || existing.is_some_and(|a| a.use_file_keyring);
+            let oauth_base = existing
+                .map(|a| a.oauth_base_url.clone())
+                .unwrap_or_else(|| DEFAULT_OAUTH_BASE_URL.into());
+
+            let creds: Arc<dyn CredentialStore> = if use_file {
                 Arc::new(FileCredentialStore::new(cfg.keyring_dir()))
             } else {
                 Arc::new(KeyringCredentialStore::new())
             };
-            let http = build_http_client_for_url(DEFAULT_OAUTH_BASE_URL)?;
+            let http = build_http_client_for_url(&oauth_base)?;
             run_pkce_loopback_login(
                 &http,
-                DEFAULT_OAUTH_BASE_URL,
+                &oauth_base,
                 None,
-                &client_id,
-                client_secret.as_deref(),
-                &account,
+                &resolved_client_id,
+                resolved_secret.as_deref(),
+                &target_id,
                 creds.as_ref(),
                 open_browser,
             )
             .await?;
 
-            let mount_point = mount.unwrap_or_else(|| {
-                dirs_home().join(if account == "default" {
-                    "GoogleDrive".to_string()
-                } else {
-                    format!("GoogleDrive-{account}")
-                })
-            });
-            cfg.upsert_account(AccountConfig {
-                id: account.clone(),
+            if cfg_status.read_only {
+                let _ = client.sync_now(Some(target_id.clone())).await;
+                return Ok(format!(
+                    "Stored credentials for declarative account '{target_id}' (config left untouched)."
+                ));
+            }
+
+            let mount_point = mount
+                .or_else(|| existing.map(|a| a.mount_point.clone()))
+                .unwrap_or_else(|| {
+                    dirs_home().join(if target_id == "default" {
+                        "GoogleDrive".to_string()
+                    } else {
+                        format!("GoogleDrive-{target_id}")
+                    })
+                });
+            let mut next_acc = existing.cloned().unwrap_or(AccountConfig {
+                id: target_id.clone(),
                 email: String::new(),
                 mount_point: mount_point.clone(),
-                oauth_client_id: client_id,
+                oauth_client_id: resolved_client_id.clone(),
                 oauth_client_id_file: None,
-                oauth_client_secret: client_secret,
+                oauth_client_secret: resolved_secret.clone(),
                 oauth_client_secret_file: None,
                 api_base_url: DEFAULT_API_BASE_URL.into(),
                 oauth_base_url: DEFAULT_OAUTH_BASE_URL.into(),
                 include_shared_drives: true,
                 include_shared_with_me: true,
                 read_only: false,
-                use_file_keyring: file_keyring,
+                use_file_keyring: use_file,
                 confirm_deletions: true,
                 backup_folders: Vec::new(),
             });
+            next_acc.mount_point = mount_point.clone();
+            next_acc.use_file_keyring = use_file;
+            if next_acc.oauth_client_id_file.is_none() {
+                next_acc.oauth_client_id = resolved_client_id;
+            }
+            if next_acc.oauth_client_secret_file.is_none() {
+                next_acc.oauth_client_secret = resolved_secret;
+            }
+            cfg.upsert_account(next_acc);
             cfg.save(&cfg_path)?;
             let _ = client.reload_config().await;
             Ok(format!(
-                "Logged in account '{account}'. Mount point: {}",
+                "Logged in account '{target_id}'. Mount point: {}",
                 mount_point.display()
             ))
         }
         Command::Logout { account } => {
+            let cfg_status = inspect_config_path(&cfg_path);
             let target_id = account
                 .or_else(|| cfg.accounts.first().map(|a| a.id.clone()))
                 .ok_or("no account specified or configured")?;
@@ -316,10 +379,58 @@ pub async fn run_cli(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
                 Arc::new(KeyringCredentialStore::new())
             };
             creds.delete_tokens(&target_id).await?;
+            if cfg_status.read_only {
+                return Ok(format!(
+                    "Cleared stored credentials for declarative account '{target_id}' (read-only config left untouched)."
+                ));
+            }
             cfg.accounts.retain(|a| a.id != target_id);
             cfg.save(&cfg_path)?;
             let _ = client.reload_config().await;
             Ok(format!("Logged out account '{target_id}'."))
+        }
+        Command::Config => {
+            let info = match client.config_info().await {
+                Ok(info) => info,
+                Err(_) => {
+                    let st = inspect_config_path(&cfg_path);
+                    driveway_ipc::ConfigInfo {
+                        config_path: st.config_path,
+                        resolved_path: st.resolved_path,
+                        read_only: st.read_only,
+                        nix_managed: st.nix_managed,
+                        reason: st.reason,
+                        cache_dir: cfg.cache_dir.to_string_lossy().into_owned(),
+                        data_dir: cfg.data_dir.to_string_lossy().into_owned(),
+                        managed_theme: cfg.theme.clone(),
+                    }
+                }
+            };
+            if cli.json {
+                return Ok(serde_json::to_string_pretty(&info)?);
+            }
+            let mode = if info.nix_managed {
+                "Nix (read-only)"
+            } else if info.read_only {
+                "Read-only"
+            } else {
+                "Writable"
+            };
+            let mut out = format!("Config: {}\nMode:   {}\n", info.config_path, mode);
+            if let Some(ref resolved) = info.resolved_path {
+                if resolved != &info.config_path {
+                    out.push_str(&format!("Target: {}\n", resolved));
+                }
+            }
+            out.push_str(&format!("Cache:  {}\n", info.cache_dir));
+            out.push_str(&format!("Data:   {}\n", info.data_dir));
+            if let Some(ref t) = info.managed_theme {
+                out.push_str(&format!("Theme:  {}\n", t));
+            }
+            if let Some(ref r) = info.reason {
+                out.push_str(&format!("Note:   {}\n", r));
+            }
+            Ok(out.trim_end().to_string())
         }
         Command::Status { account, waybar } => {
             let accounts = client.status(account).await?;
@@ -504,13 +615,78 @@ pub async fn run_cli(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
                 let high = high_mb * 1024 * 1024;
                 let low = low_mb * 1024 * 1024;
                 client.set_cache_limits(high, low).await?;
-                cfg.cache_high_watermark_bytes = high;
-                cfg.cache_low_watermark_bytes = low;
-                if cfg_path.exists() {
-                    let _ = cfg.save(&cfg_path);
-                }
                 Ok(format!(
                     "Updated cache limits: high={high_mb} MiB, low={low_mb} MiB"
+                ))
+            }
+            CacheAction::Move { new_path } => {
+                let new_path = expand_tilde_path(&new_path);
+                let new_str = new_path.to_string_lossy().into_owned();
+                match client.move_cache(new_str.clone()).await {
+                    Ok(()) => return Ok(format!("Moved local cache to {new_str}")),
+                    Err(CoreError::Offline(_)) => {}
+                    Err(e) => return Err(e.into()),
+                }
+                let status = inspect_config_path(&cfg_path);
+                if status.read_only {
+                    return Err(format!(
+                        "configuration is read-only: {}",
+                        status.reason.as_deref().unwrap_or("read-only")
+                    )
+                    .into());
+                }
+                let old_cache = cfg.cache_dir.clone();
+                if new_path == old_cache {
+                    return Ok(format!("Local cache is already at {}", new_path.display()));
+                }
+                if new_path.exists() && !new_path.is_dir() {
+                    return Err(format!("{} exists and is not a directory", new_path.display()).into());
+                }
+                if new_path.starts_with(&old_cache) {
+                    return Err(
+                        "new cache directory cannot be inside the current cache directory".into(),
+                    );
+                }
+                for acc in &cfg.accounts {
+                    let mnt = std::fs::canonicalize(&acc.mount_point)
+                        .unwrap_or_else(|_| acc.mount_point.clone());
+                    let nc = std::fs::canonicalize(&new_path)
+                        .unwrap_or_else(|_| new_path.clone());
+                    if nc.starts_with(&mnt) || mnt.starts_with(&nc) {
+                        return Err(format!(
+                            "cache directory {} cannot overlap mount point {}",
+                            new_path.display(),
+                            mnt.display()
+                        )
+                        .into());
+                    }
+                }
+                std::fs::create_dir_all(&new_path)?;
+                for acc in &cfg.accounts {
+                    let old_acc = old_cache.join("accounts").join(&acc.id);
+                    let new_acc = new_path.join("accounts").join(&acc.id);
+                    std::fs::create_dir_all(&new_acc)?;
+                    if old_acc.exists() && old_acc != new_acc {
+                        move_dir_contents(&old_acc, &new_acc)?;
+                        let _ = std::fs::remove_dir(&old_acc);
+                    }
+                    let db_path = cfg.account_data_dir(&acc.id).join("metadata.db");
+                    if db_path.exists() {
+                        if let Ok(store) = driveway_store::Store::open(&db_path) {
+                            let _ = store.rewrite_cache_path_prefix(
+                                &old_acc.to_string_lossy(),
+                                &new_acc.to_string_lossy(),
+                            );
+                        }
+                    }
+                }
+                let _ = std::fs::remove_dir(old_cache.join("accounts"));
+                let _ = std::fs::remove_dir(&old_cache);
+                cfg.cache_dir = new_path.clone();
+                cfg.save(&cfg_path)?;
+                Ok(format!(
+                    "Moved local cache and updated config to {}",
+                    new_path.display()
                 ))
             }
         },
@@ -527,9 +703,20 @@ pub async fn run_cli(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
             Ok("Sync resumed.".into())
         }
         Command::MoveFolder { new_path, account } => {
+            let new_path = expand_tilde_path(&new_path);
             let new_str = new_path.to_string_lossy().into_owned();
-            if client.move_mount(account.clone(), new_str.clone()).await.is_ok() {
-                return Ok(format!("Moved Google Drive folder to {new_str}"));
+            match client.move_mount(account.clone(), new_str.clone()).await {
+                Ok(()) => return Ok(format!("Moved Google Drive folder to {new_str}")),
+                Err(CoreError::Offline(_)) => {}
+                Err(e) => return Err(e.into()),
+            }
+            let status = inspect_config_path(&cfg_path);
+            if status.read_only {
+                return Err(format!(
+                    "configuration is read-only: {}",
+                    status.reason.as_deref().unwrap_or("read-only")
+                )
+                .into());
             }
             // Daemon offline: relocate config and any plain offline directory contents directly.
             let target_acc = if let Some(ref id) = account {
@@ -545,7 +732,7 @@ pub async fn run_cli(cli: Cli) -> Result<String, Box<dyn std::error::Error>> {
             let old_mount = target_acc.mount_point.clone();
             std::fs::create_dir_all(&new_path)?;
             if old_mount.exists() && old_mount != new_path {
-                copy_plain_dir_into(&old_mount, &new_path)?;
+                move_dir_contents(&old_mount, &new_path)?;
                 let _ = std::fs::remove_dir(&old_mount);
             }
             target_acc.mount_point = new_path.clone();
@@ -879,26 +1066,6 @@ async fn collect_deletion_ids(
     } else {
         Err("specify a deletion ID or --all".into())
     }
-}
-
-fn copy_plain_dir_into(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
-    for entry in std::fs::read_dir(src)? {
-        let entry = entry?;
-        let ftype = entry.file_type()?;
-        if ftype.is_symlink() {
-            continue;
-        }
-        let target = dst.join(entry.file_name());
-        if ftype.is_dir() {
-            std::fs::create_dir_all(&target)?;
-            copy_plain_dir_into(&entry.path(), &target)?;
-            let _ = std::fs::remove_dir(entry.path());
-        } else if ftype.is_file() && std::fs::rename(entry.path(), &target).is_err() {
-            std::fs::copy(entry.path(), &target)?;
-            std::fs::remove_file(entry.path())?;
-        }
-    }
-    Ok(())
 }
 
 fn dirs_home() -> PathBuf {

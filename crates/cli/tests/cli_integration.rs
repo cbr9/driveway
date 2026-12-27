@@ -42,6 +42,9 @@ fn parses_cli_subcommands() {
     assert!(Cli::try_parse_from(["driveway", "status", "--waybar"]).is_ok());
     assert!(Cli::try_parse_from(["driveway", "search", "roadmap", "--limit", "20"]).is_ok());
     assert!(Cli::try_parse_from(["driveway", "open"]).is_ok());
+    assert!(Cli::try_parse_from(["driveway", "config"]).is_ok());
+    assert!(Cli::try_parse_from(["driveway", "cache", "move", "/mnt/data/cache"]).is_ok());
+    assert!(Cli::try_parse_from(["driveway", "login", "--account", "personal"]).is_ok());
     let b_ex = Cli::try_parse_from([
         "driveway",
         "backup",

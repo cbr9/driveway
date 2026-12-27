@@ -51,6 +51,16 @@ impl DaemonService for FakeDaemon {
                 });
                 IpcResponse::Ok
             }
+            IpcRequest::ConfigInfo => IpcResponse::ConfigInfo(driveway_ipc::ConfigInfo {
+                config_path: "/nix/store/abc-config.toml".into(),
+                resolved_path: Some("/nix/store/abc-config.toml".into()),
+                read_only: true,
+                nix_managed: true,
+                reason: Some("Managed declaratively via Nix store (/nix/store)".into()),
+                cache_dir: "/home/u/.cache/driveway".into(),
+                data_dir: "/home/u/.local/share/driveway".into(),
+                managed_theme: Some("dark".into()),
+            }),
             _ => IpcResponse::Ok,
         }
     }
@@ -87,6 +97,11 @@ async fn unix_socket_roundtrip_and_event_stream() {
         .unwrap()
         .unwrap();
     assert!(matches!(ev, IpcEvent::StatusChanged { paused: true, .. }));
+
+    let info = client.config_info().await.unwrap();
+    assert!(info.read_only && info.nix_managed);
+    assert_eq!(info.managed_theme.as_deref(), Some("dark"));
+    client.move_cache("/tmp/new-cache".into()).await.unwrap();
 
     cancel.cancel();
     srv_task.await.unwrap();
@@ -366,4 +381,16 @@ fn wire_format_contract_matches_external_clients() {
     .unwrap();
     assert_eq!(backup_val["kind"].as_str(), Some("backup_added"));
     assert_eq!(backup_val["backup"]["id"].as_str(), Some("docs"));
+
+    let move_cache_val: Value = serde_json::to_value(IpcRequest::MoveCache {
+        new_cache_dir: "/mnt/data/driveway-cache".into(),
+    })
+    .unwrap();
+    assert_eq!(move_cache_val["op"].as_str(), Some("move_cache"));
+    assert_eq!(
+        move_cache_val["new_cache_dir"].as_str(),
+        Some("/mnt/data/driveway-cache")
+    );
+    let cfg_req_val: Value = serde_json::to_value(IpcRequest::ConfigInfo).unwrap();
+    assert_eq!(cfg_req_val["op"].as_str(), Some("config_info"));
 }

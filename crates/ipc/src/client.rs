@@ -11,8 +11,8 @@ use driveway_core::model::{
 };
 
 use crate::protocol::{
-    AccountStatus, BackupFolderStatus, CacheStatsReport, IpcEvent, IpcRequest, IpcResponse,
-    NodeSummary, PruneResult,
+    AccountStatus, BackupFolderStatus, CacheStatsReport, ConfigInfo, IpcEvent, IpcRequest,
+    IpcResponse, NodeSummary, PruneResult,
 };
 
 #[derive(Debug, Clone)]
@@ -211,6 +211,25 @@ impl IpcClient {
             IpcResponse::Ok => Ok(()),
             IpcResponse::Error { message } => Err(CoreError::Other(message)),
             other => Err(CoreError::Other(format!("unexpected limits reply: {other:?}"))),
+        }
+    }
+
+    pub async fn move_cache(&self, new_cache_dir: String) -> CoreResult<()> {
+        match self
+            .request(&IpcRequest::MoveCache { new_cache_dir })
+            .await?
+        {
+            IpcResponse::Ok => Ok(()),
+            IpcResponse::Error { message } => Err(CoreError::Other(message)),
+            other => Err(CoreError::Other(format!("unexpected move_cache reply: {other:?}"))),
+        }
+    }
+
+    pub async fn config_info(&self) -> CoreResult<ConfigInfo> {
+        match self.request(&IpcRequest::ConfigInfo).await? {
+            IpcResponse::ConfigInfo(info) => Ok(info),
+            IpcResponse::Error { message } => Err(CoreError::Other(message)),
+            other => Err(CoreError::Other(format!("unexpected config_info reply: {other:?}"))),
         }
     }
 
