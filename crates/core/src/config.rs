@@ -17,8 +17,10 @@ pub const DEFAULT_UPLOAD_CONCURRENCY: usize = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackupFolderConfig {
+    #[serde(default)]
     pub id: String,
     pub local_path: PathBuf,
+    #[serde(default)]
     pub remote_path: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -83,9 +85,14 @@ pub struct AccountConfig {
     #[serde(default)]
     pub email: String,
     pub mount_point: PathBuf,
+    #[serde(default)]
     pub oauth_client_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_client_id_file: Option<PathBuf>,
     #[serde(default)]
     pub oauth_client_secret: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oauth_client_secret_file: Option<PathBuf>,
     #[serde(default = "default_api_base_url")]
     pub api_base_url: String,
     #[serde(default = "default_oauth_base_url")]
@@ -102,6 +109,44 @@ pub struct AccountConfig {
     pub confirm_deletions: bool,
     #[serde(default)]
     pub backup_folders: Vec<BackupFolderConfig>,
+}
+
+impl AccountConfig {
+    /// Returns the OAuth Client ID from `oauth_client_id_file` (if configured) or `oauth_client_id`.
+    pub fn resolved_oauth_client_id(&self) -> CoreResult<String> {
+        if let Some(ref path) = self.oauth_client_id_file {
+            let content = std::fs::read_to_string(path).map_err(|e| {
+                CoreError::InvalidConfig(format!(
+                    "failed reading oauth_client_id_file {}: {e}",
+                    path.display()
+                ))
+            })?;
+            let trimmed = content.trim().to_string();
+            if trimmed.is_empty() {
+                return Err(CoreError::InvalidConfig(format!(
+                    "oauth_client_id_file {} is empty",
+                    path.display()
+                )));
+            }
+            return Ok(trimmed);
+        }
+        Ok(self.oauth_client_id.trim().to_string())
+    }
+
+    /// Returns the optional OAuth Client Secret from `oauth_client_secret_file` or `oauth_client_secret`.
+    pub fn resolved_oauth_client_secret(&self) -> CoreResult<Option<String>> {
+        if let Some(ref path) = self.oauth_client_secret_file {
+            let content = std::fs::read_to_string(path).map_err(|e| {
+                CoreError::InvalidConfig(format!(
+                    "failed reading oauth_client_secret_file {}: {e}",
+                    path.display()
+                ))
+            })?;
+            let trimmed = content.trim().to_string();
+            return Ok((!trimmed.is_empty()).then_some(trimmed));
+        }
+        Ok(self.oauth_client_secret.clone())
+    }
 }
 
 fn default_api_base_url() -> String {
@@ -164,6 +209,8 @@ pub struct Config {
     pub max_upload_kbps: u64,
     #[serde(default)]
     pub max_download_kbps: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme: Option<String>,
     #[serde(default)]
     pub accounts: Vec<AccountConfig>,
 }
@@ -182,8 +229,175 @@ impl Default for Config {
             upload_concurrency: DEFAULT_UPLOAD_CONCURRENCY,
             max_upload_kbps: 0,
             max_download_kbps: 0,
+            theme: None,
             accounts: Vec::new(),
         }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigStatus {
+    pub config_path: String,
+    #[serde(default)]
+    pub resolved_path: Option<String>,
+    pub read_only: bool,
+    pub nix_managed: bool,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+pub fn expand_tilde_path(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix("~/") {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    } else if s == "~" {
+        if let Some(home) = std::env::var_os("HOME") {
+            return PathBuf::from(home);
+        }
+    }
+    path.to_path_buf()
+}
+
+/// Recursively moves regular files and directories from `src` into `dst`,
+/// falling back to `copy` + `remove_file` across different filesystems (`EXDEV`).
+pub fn move_dir_contents(src: &Path, dst: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let ftype = entry.file_type()?;
+        if ftype.is_symlink() {
+            continue;
+        }
+        let target = dst.join(entry.file_name());
+        if ftype.is_dir() {
+            std::fs::create_dir_all(&target)?;
+            move_dir_contents(&entry.path(), &target)?;
+            let _ = std::fs::remove_dir(entry.path());
+        } else if ftype.is_file() && std::fs::rename(entry.path(), &target).is_err() {
+            std::fs::copy(entry.path(), &target)?;
+            std::fs::remove_file(entry.path())?;
+        }
+    }
+    Ok(())
+}
+
+pub fn is_nix_store_path(path: &Path) -> bool {
+    if path.starts_with("/nix/store") {
+        return true;
+    }
+    if let Ok(target) = std::fs::read_link(path) {
+        if target.starts_with("/nix/store") {
+            return true;
+        }
+    }
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        if canon.starts_with("/nix/store") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Inspects a config file path (including symlinks and parent directories) to detect
+/// read-only files and declarative Nix store configurations without modifying disk.
+pub fn inspect_config_path(path: &Path) -> ConfigStatus {
+    let config_path = path.to_string_lossy().into_owned();
+    let link_target = std::fs::read_link(path).ok();
+    let canonical = std::fs::canonicalize(path).ok();
+    let resolved_path = canonical
+        .as_ref()
+        .or(link_target.as_ref())
+        .map(|p| p.to_string_lossy().into_owned());
+
+    let forced_ro = std::env::var("DRIVEWAY_READ_ONLY_CONFIG")
+        .ok()
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false);
+
+    if is_nix_store_path(path) {
+        return ConfigStatus {
+            config_path,
+            resolved_path,
+            read_only: true,
+            nix_managed: true,
+            reason: Some("Managed declaratively via Nix store (/nix/store)".into()),
+        };
+    }
+    if forced_ro {
+        return ConfigStatus {
+            config_path,
+            resolved_path,
+            read_only: true,
+            nix_managed: false,
+            reason: Some("Configuration marked read-only by DRIVEWAY_READ_ONLY_CONFIG".into()),
+        };
+    }
+
+    if let Ok(sym_meta) = std::fs::symlink_metadata(path) {
+        let target_meta = std::fs::metadata(path).ok();
+        let meta_ro = target_meta
+            .as_ref()
+            .map(|m| m.permissions().readonly())
+            .unwrap_or_else(|| sym_meta.permissions().readonly());
+        if meta_ro {
+            return ConfigStatus {
+                config_path,
+                resolved_path,
+                read_only: true,
+                nix_managed: false,
+                reason: Some("Configuration file is read-only".into()),
+            };
+        }
+        if let Err(err) = std::fs::OpenOptions::new().append(true).open(path) {
+            if err.kind() == std::io::ErrorKind::PermissionDenied
+                || err.raw_os_error() == Some(30)
+            {
+                return ConfigStatus {
+                    config_path,
+                    resolved_path,
+                    read_only: true,
+                    nix_managed: false,
+                    reason: Some("Configuration file is read-only".into()),
+                };
+            }
+        }
+    } else {
+        let mut ancestor = path.parent();
+        while let Some(dir) = ancestor {
+            if dir.exists() {
+                if is_nix_store_path(dir) {
+                    return ConfigStatus {
+                        config_path,
+                        resolved_path: Some(dir.to_string_lossy().into_owned()),
+                        read_only: true,
+                        nix_managed: true,
+                        reason: Some("Managed declaratively via Nix store (/nix/store)".into()),
+                    };
+                }
+                if let Ok(meta) = std::fs::metadata(dir) {
+                    if meta.permissions().readonly() {
+                        return ConfigStatus {
+                            config_path,
+                            resolved_path: Some(dir.to_string_lossy().into_owned()),
+                            read_only: true,
+                            nix_managed: false,
+                            reason: Some("Configuration directory is read-only".into()),
+                        };
+                    }
+                }
+                break;
+            }
+            ancestor = dir.parent();
+        }
+    }
+
+    ConfigStatus {
+        config_path,
+        resolved_path,
+        read_only: false,
+        nix_managed: false,
+        reason: None,
     }
 }
 
@@ -224,13 +438,57 @@ impl Config {
 
     pub fn load(path: &Path) -> CoreResult<Self> {
         let text = std::fs::read_to_string(path)?;
-        let cfg: Self = toml::from_str(&text)
+        let mut cfg: Self = toml::from_str(&text)
             .map_err(|e| CoreError::InvalidConfig(format!("failed parsing {path:?}: {e}")))?;
+        cfg.normalize();
         cfg.validate()?;
         Ok(cfg)
     }
 
+    /// Expands `~/` paths and populates omitted declarative backup `id` / `remote_path` values.
+    pub fn normalize(&mut self) {
+        self.cache_dir = expand_tilde_path(&self.cache_dir);
+        self.data_dir = expand_tilde_path(&self.data_dir);
+        self.ipc_socket_path = expand_tilde_path(&self.ipc_socket_path);
+        for acc in &mut self.accounts {
+            acc.mount_point = expand_tilde_path(&acc.mount_point);
+            acc.oauth_client_id_file = acc
+                .oauth_client_id_file
+                .as_ref()
+                .map(|p| expand_tilde_path(p));
+            acc.oauth_client_secret_file = acc
+                .oauth_client_secret_file
+                .as_ref()
+                .map(|p| expand_tilde_path(p));
+            let mut seen_ids: Vec<String> = acc
+                .backup_folders
+                .iter()
+                .filter(|b| !b.id.trim().is_empty())
+                .map(|b| b.id.clone())
+                .collect();
+            for b in &mut acc.backup_folders {
+                b.local_path = expand_tilde_path(&b.local_path);
+                if b.id.trim().is_empty() {
+                    let generated = make_backup_id(&b.local_path, &seen_ids);
+                    seen_ids.push(generated.clone());
+                    b.id = generated;
+                }
+                if b.remote_path.trim().is_empty() {
+                    b.remote_path = default_backup_remote_path(&b.local_path);
+                }
+            }
+        }
+    }
+
     pub fn save(&self, path: &Path) -> CoreResult<()> {
+        let status = inspect_config_path(path);
+        if status.read_only {
+            return Err(CoreError::ReadOnlyConfig(
+                status
+                    .reason
+                    .unwrap_or_else(|| "configuration file is read-only".into()),
+            ));
+        }
         self.validate()?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -269,6 +527,13 @@ impl Config {
             return Err(CoreError::InvalidConfig(
                 "upload_concurrency must be >= 1".into(),
             ));
+        }
+        if let Some(ref t) = self.theme {
+            if !matches!(t.trim().to_ascii_lowercase().as_str(), "system" | "light" | "dark") {
+                return Err(CoreError::InvalidConfig(format!(
+                    "invalid theme '{t}': expected system, light, or dark"
+                )));
+            }
         }
         Ok(())
     }
@@ -314,7 +579,9 @@ mod tests {
             email: "me@example.com".into(),
             mount_point: dir.path().join("mnt"),
             oauth_client_id: "client-id.apps.googleusercontent.com".into(),
+            oauth_client_id_file: None,
             oauth_client_secret: Some("secret".into()),
+            oauth_client_secret_file: None,
             api_base_url: DEFAULT_API_BASE_URL.into(),
             oauth_base_url: DEFAULT_OAUTH_BASE_URL.into(),
             include_shared_drives: true,
@@ -363,5 +630,115 @@ mod tests {
             ..Config::default()
         };
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn inspects_read_only_and_nix_config_paths_and_refuses_save() {
+        assert!(is_nix_store_path(Path::new("/nix/store/abc-driveway-config.toml")));
+        let nix_status = inspect_config_path(Path::new("/nix/store/abc-driveway-config.toml"));
+        assert!(nix_status.read_only);
+        assert!(nix_status.nix_managed);
+
+        let dir = tempfile::tempdir().unwrap();
+        let writable = dir.path().join("writable.toml");
+        Config::default().save(&writable).unwrap();
+        let w_status = inspect_config_path(&writable);
+        assert!(!w_status.read_only);
+        assert!(!w_status.nix_managed);
+
+        let ro_target = dir.path().join("readonly.toml");
+        Config::default().save(&ro_target).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&ro_target, std::fs::Permissions::from_mode(0o444)).unwrap();
+        }
+        let ro_status = inspect_config_path(&ro_target);
+        assert!(ro_status.read_only);
+        assert!(matches!(
+            Config::default().save(&ro_target),
+            Err(CoreError::ReadOnlyConfig(_))
+        ));
+
+        #[cfg(unix)]
+        {
+            let link = dir.path().join("linked.toml");
+            std::os::unix::fs::symlink(&ro_target, &link).unwrap();
+            let link_status = inspect_config_path(&link);
+            assert!(link_status.read_only);
+            assert!(matches!(
+                Config::default().save(&link),
+                Err(CoreError::ReadOnlyConfig(_))
+            ));
+            // Symlink itself must remain intact.
+            assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&ro_target, std::fs::Permissions::from_mode(0o644));
+        }
+    }
+
+    #[test]
+    fn loads_declarative_config_with_secret_files_and_theme() {
+        let dir = tempfile::tempdir().unwrap();
+        let id_file = dir.path().join("client_id");
+        let secret_file = dir.path().join("client_secret");
+        std::fs::write(&id_file, "my-client-id.apps.googleusercontent.com\n").unwrap();
+        std::fs::write(&secret_file, "my-secret\n").unwrap();
+
+        let cfg_path = dir.path().join("config.toml");
+        let toml_text = format!(
+            r#"
+theme = "dark"
+
+[[accounts]]
+id = "personal"
+mount_point = "/tmp/driveway-mnt"
+oauth_client_id_file = "{}"
+oauth_client_secret_file = "{}"
+
+[[accounts.backup_folders]]
+local_path = "/tmp/my-docs"
+"#,
+            id_file.display(),
+            secret_file.display()
+        );
+        std::fs::write(&cfg_path, toml_text).unwrap();
+
+        let cfg = Config::load(&cfg_path).unwrap();
+        assert_eq!(cfg.theme.as_deref(), Some("dark"));
+        let acc = &cfg.accounts[0];
+        assert_eq!(
+            acc.resolved_oauth_client_id().unwrap(),
+            "my-client-id.apps.googleusercontent.com"
+        );
+        assert_eq!(
+            acc.resolved_oauth_client_secret().unwrap().as_deref(),
+            Some("my-secret")
+        );
+        assert_eq!(acc.backup_folders[0].id, "my-docs");
+        assert!(acc.backup_folders[0].remote_path.starts_with("/Backups/"));
+
+        let bad = Config {
+            theme: Some("neon".into()),
+            ..Config::default()
+        };
+        assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn moves_nested_dir_contents() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        let dst = dir.path().join("dst");
+        std::fs::create_dir_all(src.join("nested")).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(src.join("a.txt"), b"alpha").unwrap();
+        std::fs::write(src.join("nested/b.txt"), b"beta").unwrap();
+
+        move_dir_contents(&src, &dst).unwrap();
+        assert_eq!(std::fs::read(dst.join("a.txt")).unwrap(), b"alpha");
+        assert_eq!(std::fs::read(dst.join("nested/b.txt")).unwrap(), b"beta");
+        assert!(!src.join("a.txt").exists());
+        assert!(!src.join("nested/b.txt").exists());
     }
 }

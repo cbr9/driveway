@@ -1954,6 +1954,70 @@ impl Store {
             .map_err(db_err)?;
         Ok(n as usize)
     }
+
+    /// Rewrites cached staging paths stored inside `conflicts` and `upload_queue` when the
+    /// account's cache directory is relocated.
+    pub fn rewrite_cache_path_prefix(&self, old_prefix: &str, new_prefix: &str) -> CoreResult<usize> {
+        let mut conn = self.lock();
+        let tx = conn.transaction().map_err(db_err)?;
+        let mut updated = 0usize;
+
+        let conflict_rows: Vec<(i64, String)> = {
+            let mut stmt = tx
+                .prepare("SELECT id, staging_path FROM conflicts")
+                .map_err(db_err)?;
+            let iter = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .map_err(db_err)?;
+            iter.collect::<Result<Vec<_>, _>>().map_err(db_err)?
+        };
+        for (id, staging_path) in conflict_rows {
+            if let Some(rest) = staging_path.strip_prefix(old_prefix) {
+                let next = format!("{new_prefix}{rest}");
+                tx.execute(
+                    "UPDATE conflicts SET staging_path = ?1 WHERE id = ?2",
+                    params![next, id],
+                )
+                .map_err(db_err)?;
+                updated += 1;
+            }
+        }
+
+        let job_rows: Vec<(i64, String)> = {
+            let mut stmt = tx
+                .prepare("SELECT id, payload_json FROM upload_queue")
+                .map_err(db_err)?;
+            let iter = stmt
+                .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+                .map_err(db_err)?;
+            iter.collect::<Result<Vec<_>, _>>().map_err(db_err)?
+        };
+        for (id, payload_json) in job_rows {
+            let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&payload_json) else {
+                continue;
+            };
+            let Some(orig) = val.get("staging_path").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if let Some(rest) = orig.strip_prefix(old_prefix) {
+                let next = format!("{new_prefix}{rest}");
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("staging_path".into(), serde_json::Value::String(next));
+                }
+                let encoded = serde_json::to_string(&val)
+                    .map_err(|e| CoreError::Other(format!("encode upload payload: {e}")))?;
+                tx.execute(
+                    "UPDATE upload_queue SET payload_json = ?1 WHERE id = ?2",
+                    params![encoded, id],
+                )
+                .map_err(db_err)?;
+                updated += 1;
+            }
+        }
+
+        tx.commit().map_err(db_err)?;
+        Ok(updated)
+    }
 }
 
 fn row_to_backup_file(r: &Row<'_>) -> rusqlite::Result<BackupFileRow> {
@@ -2526,5 +2590,41 @@ mod tests {
         let under = s.search_nodes("_2026", 10).unwrap();
         assert_eq!(under.len(), 1);
         assert_eq!(under[0].remote_id, "s1");
+    }
+
+    #[test]
+    fn rewrites_cache_path_prefixes_in_conflicts_and_uploads() {
+        let s = test_store();
+        s.upsert_remote_nodes(&[make_file("r1", Some("root-1"), "doc.txt", 10, "m1")])
+            .unwrap();
+        let node = s.get_node_by_remote_id("r1").unwrap().unwrap();
+        let old_dir = "/old/cache/accounts/personal";
+        let new_dir = "/new/drive/cache/accounts/personal";
+        s.insert_conflict(
+            node.inode,
+            "r1",
+            "/doc.txt",
+            Some("lm"),
+            Some("rm"),
+            Some("v1"),
+            Some("v2"),
+            &format!("{old_dir}/conflicts/1.bin"),
+        )
+        .unwrap();
+        let payload = serde_json::json!({
+            "staging_path": format!("{old_dir}/dirty/{}/1.bin", node.inode),
+            "total_size": 10,
+        })
+        .to_string();
+        s.enqueue_upload(node.inode, UploadOpKind::UpdateContent, &payload)
+            .unwrap();
+
+        let count = s.rewrite_cache_path_prefix(old_dir, new_dir).unwrap();
+        assert_eq!(count, 2);
+
+        let conflicts = s.list_open_conflicts().unwrap();
+        assert_eq!(conflicts[0].staging_path, format!("{new_dir}/conflicts/1.bin"));
+        let jobs = s.list_pending_uploads().unwrap();
+        assert!(jobs[0].payload_json.contains(&format!("{new_dir}/dirty/")));
     }
 }

@@ -87,6 +87,7 @@ async fn cli_commands_drive_live_daemon() {
         upload_concurrency: 4,
         max_upload_kbps: 0,
         max_download_kbps: 0,
+        theme: None,
         cache_high_watermark_bytes: 1024 * 1024,
         cache_low_watermark_bytes: 512 * 1024,
         accounts: vec![AccountConfig {
@@ -94,7 +95,9 @@ async fn cli_commands_drive_live_daemon() {
             email: "u@example.com".into(),
             mount_point: dir.path().join("mnt"),
             oauth_client_id: "cid".into(),
+            oauth_client_id_file: None,
             oauth_client_secret: None,
+            oauth_client_secret_file: None,
             api_base_url: srv.base_url(),
             oauth_base_url: srv.base_url(),
             include_shared_drives: true,

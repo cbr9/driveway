@@ -29,6 +29,9 @@ pub enum CoreError {
     #[error("invalid configuration: {0}")]
     InvalidConfig(String),
 
+    #[error("read-only configuration: {0}")]
+    ReadOnlyConfig(String),
+
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 

@@ -53,7 +53,7 @@ impl Drop for SingleflightGuard {
 }
 
 pub struct BlockCache {
-    cache_dir: Arc<PathBuf>,
+    cache_dir: Arc<std::sync::RwLock<PathBuf>>,
     chunk_size: u64,
     readahead_chunks: u64,
     high_watermark: AtomicU64,
@@ -82,7 +82,7 @@ impl BlockCache {
         std::fs::create_dir_all(cache_dir.join("dirty"))?;
         std::fs::create_dir_all(cache_dir.join("conflicts"))?;
         Ok(Self {
-            cache_dir: Arc::new(cache_dir),
+            cache_dir: Arc::new(std::sync::RwLock::new(cache_dir)),
             chunk_size: chunk_size.max(1),
             readahead_chunks: DEFAULT_READAHEAD_CHUNKS,
             high_watermark: AtomicU64::new(high_watermark),
@@ -117,8 +117,16 @@ impl BlockCache {
         self
     }
 
-    pub fn cache_dir(&self) -> &Path {
-        &self.cache_dir
+    pub fn cache_dir(&self) -> PathBuf {
+        self.cache_dir.read().unwrap().clone()
+    }
+
+    pub fn set_cache_dir(&self, new_dir: PathBuf) -> CoreResult<()> {
+        std::fs::create_dir_all(new_dir.join("chunks"))?;
+        std::fs::create_dir_all(new_dir.join("dirty"))?;
+        std::fs::create_dir_all(new_dir.join("conflicts"))?;
+        *self.cache_dir.write().unwrap() = new_dir;
+        Ok(())
     }
 
     pub fn chunk_size(&self) -> u64 {
@@ -145,7 +153,7 @@ impl BlockCache {
     }
 
     pub fn chunk_path(&self, inode: u64, generation: u64, chunk_index: u64) -> PathBuf {
-        self.cache_dir
+        self.cache_dir()
             .join("chunks")
             .join((inode % 256).to_string())
             .join(inode.to_string())
@@ -154,7 +162,7 @@ impl BlockCache {
     }
 
     pub fn generation_dir(&self, inode: u64, generation: u64) -> PathBuf {
-        self.cache_dir
+        self.cache_dir()
             .join("chunks")
             .join((inode % 256).to_string())
             .join(inode.to_string())
@@ -162,14 +170,14 @@ impl BlockCache {
     }
 
     pub fn dirty_staging_path(&self, inode: u64, generation: u64) -> PathBuf {
-        self.cache_dir
+        self.cache_dir()
             .join("dirty")
             .join(inode.to_string())
             .join(format!("{generation}.bin"))
     }
 
     pub fn conflict_dir(&self) -> PathBuf {
-        self.cache_dir.join("conflicts")
+        self.cache_dir().join("conflicts")
     }
 
     pub async fn acquire_handle(&self, inode: u64, generation: u64) {
@@ -225,7 +233,7 @@ impl BlockCache {
             .await?;
 
         let chunk_size = self.chunk_size;
-        let cache_dir = self.cache_dir.clone();
+        let cache_dir = Arc::new(self.cache_dir());
         let gen = node.generation;
         let out = tokio::task::spawn_blocking(move || -> CoreResult<Bytes> {
             let mut out = BytesMut::with_capacity((end_exclusive - offset) as usize);
@@ -324,7 +332,7 @@ impl BlockCache {
         let Ok(permit) = sem.try_acquire_owned() else {
             return;
         };
-        let cache_dir = self.cache_dir.clone();
+        let cache_dir = Arc::new(self.cache_dir());
         let chunk_size = self.chunk_size;
         let store = self.store.clone();
         let client = self.client.clone();
@@ -354,8 +362,9 @@ impl BlockCache {
         first_chunk: u64,
         last_chunk: u64,
     ) -> CoreResult<()> {
+        let cache_dir = Arc::new(self.cache_dir());
         ensure_chunks_present_with(
-            &self.cache_dir,
+            &cache_dir,
             self.chunk_size,
             &self.store,
             &self.client,
@@ -392,7 +401,7 @@ impl BlockCache {
 
         // Hydrate full remote content so partial writes preserve untouched bytes.
         self.hydrate_inode(inode, |_, _| {}).await?;
-        let cache_dir = self.cache_dir.clone();
+        let cache_dir = Arc::new(self.cache_dir());
         let chunk_size = self.chunk_size;
         let gen = node.generation;
         let node_size = node.size;
@@ -1081,5 +1090,23 @@ mod tests {
         assert_eq!(count, 1);
         assert!(store.list_chunks_for_inode(ino1, 1).unwrap().is_empty());
         assert_eq!(store.list_chunks_for_inode(ino2, 1).unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn relocates_cache_dir_and_reads_from_new_location() {
+        let (old_dir, srv, store, cache) = setup(1024, 0).await;
+        let new_dir = tempfile::tempdir().unwrap();
+        let ino = seed_node(&store, &srv.root_id(), "f1", "move.bin", 4096);
+
+        let before = cache.read_at(ino, 0, 1024).await.unwrap();
+        assert_eq!(media_requests(&srv).len(), 1);
+
+        driveway_core::config::move_dir_contents(old_dir.path(), new_dir.path()).unwrap();
+        cache.set_cache_dir(new_dir.path().to_path_buf()).unwrap();
+        assert_eq!(cache.cache_dir(), new_dir.path());
+
+        let after = cache.read_at(ino, 0, 1024).await.unwrap();
+        assert_eq!(after, before);
+        assert_eq!(media_requests(&srv).len(), 1);
     }
 }
